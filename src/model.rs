@@ -1,0 +1,289 @@
+use std::path::PathBuf;
+
+use chrono::{DateTime, Local, Utc};
+
+#[derive(Clone, Debug)]
+pub struct SessionSummary {
+    pub id: String,
+    pub path: PathBuf,
+    pub workspace: String,
+    pub created_at_ms: i64,
+    pub source: String,
+    pub cli_version: Option<String>,
+    pub agent_path: Option<String>,
+    pub archived: bool,
+    pub size_bytes: u64,
+    pub prompts: Vec<String>,
+}
+
+impl SessionSummary {
+    pub fn title(&self) -> String {
+        self.prompts
+            .first()
+            .map(|prompt| one_line(prompt, 84))
+            .filter(|title| !title.is_empty())
+            .or_else(|| {
+                self.agent_path
+                    .as_deref()
+                    .map(|path| format!("Subagent · {path}"))
+            })
+            .unwrap_or_else(|| "Untitled session".to_owned())
+    }
+
+    pub fn short_id(&self) -> &str {
+        self.id.get(..8).unwrap_or(&self.id)
+    }
+
+    pub fn timestamp_label(&self) -> String {
+        DateTime::<Utc>::from_timestamp_millis(self.created_at_ms)
+            .map(|time| {
+                time.with_timezone(&Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "unknown time".to_owned())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Workspace {
+    pub path: String,
+    pub sessions: Vec<SessionSummary>,
+    pub updated_at_ms: i64,
+}
+
+impl Workspace {
+    pub fn name(&self) -> String {
+        if self.path == "(unknown workspace)" {
+            return self.path.clone();
+        }
+
+        PathBuf::from(&self.path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.path)
+            .to_owned()
+    }
+
+    pub fn updated_label(&self) -> String {
+        DateTime::<Utc>::from_timestamp_millis(self.updated_at_ms)
+            .map(|time| {
+                time.with_timezone(&Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "unknown time".to_owned())
+    }
+
+    pub fn prompt_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .map(|session| session.prompts.len())
+            .sum()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EventKind {
+    User,
+    Developer,
+    Answer,
+    Commentary,
+    Reasoning,
+    ToolCall,
+    ToolResult,
+    System,
+}
+
+impl EventKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::User => "USER",
+            Self::Developer => "DEVELOPER",
+            Self::Answer => "FINAL ANSWER",
+            Self::Commentary => "ASSISTANT · PROGRESS",
+            Self::Reasoning => "REASONING",
+            Self::ToolCall => "TOOL CALL",
+            Self::ToolResult => "TOOL RESULT",
+            Self::System => "SYSTEM",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TranscriptEvent {
+    pub sequence: usize,
+    pub timestamp: Option<String>,
+    pub turn_id: Option<String>,
+    pub kind: EventKind,
+    pub title: Option<String>,
+    pub text: String,
+    pub clean_text: Option<String>,
+    pub include_in_clean: bool,
+}
+
+impl TranscriptEvent {
+    pub fn displayed_text(&self, mode: ViewMode) -> &str {
+        if mode == ViewMode::AnswersOnly && self.kind == EventKind::User {
+            self.clean_text.as_deref().unwrap_or(&self.text)
+        } else {
+            &self.text
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Transcript {
+    pub session: SessionSummary,
+    pub events: Vec<TranscriptEvent>,
+    pub malformed_lines: usize,
+}
+
+impl Transcript {
+    pub fn visible_events(&self, mode: ViewMode) -> impl Iterator<Item = &TranscriptEvent> {
+        self.events.iter().filter(move |event| match mode {
+            ViewMode::Full => true,
+            ViewMode::AnswersOnly => {
+                matches!(event.kind, EventKind::User | EventKind::Answer) && event.include_in_clean
+            }
+        })
+    }
+
+    pub fn answer_count(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|event| event.kind == EventKind::Answer)
+            .count()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ViewMode {
+    Full,
+    #[default]
+    AnswersOnly,
+}
+
+impl ViewMode {
+    pub fn toggle(&mut self) {
+        *self = match self {
+            Self::Full => Self::AnswersOnly,
+            Self::AnswersOnly => Self::Full,
+        };
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RenderedLine {
+    pub text: String,
+    pub kind: EventKind,
+    pub header: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RenderedTranscript {
+    pub width: usize,
+    pub mode: ViewMode,
+    pub lines: Vec<RenderedLine>,
+}
+
+impl RenderedTranscript {
+    pub fn build(transcript: &Transcript, mode: ViewMode, width: usize) -> Self {
+        let body_width = width.saturating_sub(4).max(12);
+        let mut lines = Vec::new();
+
+        for event in transcript.visible_events(mode) {
+            let time = event
+                .timestamp
+                .as_deref()
+                .and_then(short_time)
+                .map(|time| format!("{time}  "))
+                .unwrap_or_default();
+            let suffix = event
+                .title
+                .as_deref()
+                .map(|title| format!("  ·  {title}"))
+                .unwrap_or_default();
+            lines.push(RenderedLine {
+                text: format!("{time}{}{suffix}", event.kind.label()),
+                kind: event.kind,
+                header: true,
+            });
+
+            let text = event.displayed_text(mode);
+            if text.is_empty() {
+                lines.push(RenderedLine {
+                    text: "  (empty)".to_owned(),
+                    kind: event.kind,
+                    header: false,
+                });
+            } else {
+                for source_line in text.lines() {
+                    if source_line.is_empty() {
+                        lines.push(RenderedLine {
+                            text: String::new(),
+                            kind: event.kind,
+                            header: false,
+                        });
+                        continue;
+                    }
+                    for wrapped in textwrap::wrap(source_line, body_width) {
+                        lines.push(RenderedLine {
+                            text: format!("  {wrapped}"),
+                            kind: event.kind,
+                            header: false,
+                        });
+                    }
+                }
+            }
+
+            lines.push(RenderedLine {
+                text: String::new(),
+                kind: event.kind,
+                header: false,
+            });
+        }
+
+        if lines.last().is_some_and(|line| line.text.is_empty()) {
+            lines.pop();
+        }
+
+        Self { width, mode, lines }
+    }
+}
+
+pub fn one_line(input: &str, max_chars: usize) -> String {
+    let normalized = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        normalized
+    } else {
+        let mut output = normalized
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect::<String>();
+        output.push('…');
+        output
+    }
+}
+
+fn short_time(timestamp: &str) -> Option<String> {
+    DateTime::parse_from_rfc3339(timestamp)
+        .ok()
+        .map(|time| time.with_timezone(&Local).format("%H:%M").to_string())
+}
+
+pub fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}

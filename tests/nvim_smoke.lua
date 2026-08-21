@@ -1,0 +1,66 @@
+local root = vim.env.CODEX_HISTORY_ROOT or vim.fn.getcwd()
+local backend = vim.env.CODEX_HISTORY_BACKEND or (root .. "/target/debug/codex-history")
+local fixture = root .. "/tests/fixtures/codex-home"
+local export_dir = vim.fn.tempname()
+
+assert(vim.fn.executable(backend) == 1, "build the codex-history binary before this test")
+assert(vim.fn.mkdir(export_dir, "p") == 1, "could not create temporary export directory")
+
+vim.opt.runtimepath:append(root)
+require("codex_history").setup({
+  command = backend,
+  codex_home = fixture,
+  open_cmd = "enew",
+})
+vim.cmd("CodexHistory")
+
+assert(
+  vim.wait(5000, function()
+    return vim.api.nvim_buf_line_count(0) == 7
+  end, 20),
+  "workspace catalog did not render"
+)
+assert(vim.bo.filetype == "codex-history")
+assert(vim.bo.modifiable == false)
+assert(vim.bo.readonly == true)
+
+vim.api.nvim_win_set_cursor(0, { 5, 0 })
+vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+assert(vim.api.nvim_buf_get_lines(0, 0, 1, false)[1]:find("demo"), "session list did not render")
+
+vim.api.nvim_win_set_cursor(0, { 6, 0 })
+vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+assert(
+  vim.wait(5000, function()
+    return (vim.api.nvim_buf_get_lines(0, 2, 3, false)[1] or ""):find("PROMPTS") ~= nil
+  end, 20),
+  "answers-only transcript did not render"
+)
+
+vim.cmd("CodexHistoryFull")
+assert(
+  vim.wait(5000, function()
+    return (vim.api.nvim_buf_get_lines(0, 2, 3, false)[1] or ""):find("FULL TRANSCRIPT") ~= nil
+  end, 20),
+  "full transcript did not render"
+)
+
+vim.cmd("CodexHistoryAnswers")
+assert(
+  vim.wait(5000, function()
+    return (vim.api.nvim_buf_get_lines(0, 2, 3, false)[1] or ""):find("PROMPTS") ~= nil
+  end, 20),
+  "answers-only mode did not return"
+)
+
+vim.cmd("CodexHistoryExport " .. vim.fn.fnameescape(export_dir))
+assert(
+  vim.wait(5000, function()
+    return #vim.fn.glob(export_dir .. "/*.md", false, true) == 1
+  end, 20),
+  "editor export was not created"
+)
+
+assert(vim.fn.delete(export_dir, "rf") == 0, "could not remove temporary export directory")
+print("Neovim smoke test passed")
+vim.cmd("qa!")

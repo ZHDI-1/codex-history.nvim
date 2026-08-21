@@ -1,0 +1,61 @@
+*codex-history.txt*                  Browse local Codex sessions in Neovim
+
+===============================================================================
+CONTENTS                                                   *codex-history-contents*
+
+1. Introduction                                      |codex-history-introduction|
+2. Setup                                                    |codex-history-setup|
+3. Commands                                              |codex-history-commands|
+4. Buffer mappings                                      |codex-history-mappings|
+
+===============================================================================
+INTRODUCTION                                         *codex-history-introduction*
+
+Codex History opens a read-only browser for workspaces, sessions, and session
+transcripts. The Neovim UI uses the same Rust parser and Markdown exporter as
+the codex-history terminal application.
+
+===============================================================================
+SETUP                                                       *codex-history-setup*
+
+The `codex-history` executable must be on $PATH. The plugin works without an
+explicit setup call. Optional configuration:
+>
+  require("codex_history").setup({
+    command = "codex-history",
+    codex_home = nil,       -- $CODEX_HOME or ~/.codex
+    export_dir = nil,       -- backend default: current directory
+    active_only = false,
+    open_cmd = "tabnew",
+    mappings = true,
+  })
+<
+`command` may also be a list, which is useful while developing:
+>
+  command = { "cargo", "run", "--quiet", "--" }
+<
+===============================================================================
+COMMANDS                                                 *codex-history-commands*
+
+:CodexHistory                 Open the browser.
+:CodexHistoryRefresh          Refresh the current view.
+:CodexHistoryBack             Return to the parent view.
+:CodexHistoryFull             Load the full current transcript.
+:CodexHistoryAnswers          Load prompts and final answers only.
+:CodexHistoryToggle           Toggle the transcript mode.
+:CodexHistoryExport [dir]     Export prompts and final answers to Markdown.
+
+===============================================================================
+BUFFER MAPPINGS                                         *codex-history-mappings*
+
+<CR>, l       Open the workspace or session under the cursor.
+<BS>, h       Return to the parent view.
+q             Close the browser.
+r             Refresh the current view.
+v, f          Toggle full and answers-only transcript modes.
+e             Export prompts and final answers.
+?             Show help.
+
+Use Neovim's normal /, n, and N commands to search transcript buffers.
+
+vim:tw=78:ts=8:noet:ft=help:norl:
