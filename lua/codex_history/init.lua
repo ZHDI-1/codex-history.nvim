@@ -78,6 +78,25 @@ local function replace_buffer(state, lines, line_items, highlights)
   vim.bo[state.buf].readonly = true
 end
 
+local function set_view_filetype(state, filetype)
+  if not vim.api.nvim_buf_is_valid(state.buf) then
+    return
+  end
+
+  if filetype ~= "markdown" and vim.treesitter and vim.treesitter.stop then
+    pcall(vim.treesitter.stop, state.buf)
+  end
+  if vim.bo[state.buf].filetype ~= filetype then
+    vim.bo[state.buf].filetype = filetype
+  end
+
+  -- Setting the Markdown filetype lets parser managers install a missing
+  -- parser. Starting it here also supports users who manage parsers manually.
+  if filetype == "markdown" and vim.treesitter and vim.treesitter.start then
+    pcall(vim.treesitter.start, state.buf, "markdown")
+  end
+end
+
 local function render_loading(state, message)
   replace_buffer(state, {
     "CODEX HISTORY",
@@ -175,6 +194,7 @@ end
 
 local function render_workspaces(state)
   state.view = "workspaces"
+  set_view_filetype(state, "codex-history")
   local catalog = state.catalog or { workspaces = {}, warnings = {} }
   local session_count = 0
   for _, workspace in ipairs(catalog.workspaces or {}) do
@@ -247,6 +267,7 @@ end
 
 local function render_sessions(state)
   state.view = "sessions"
+  set_view_filetype(state, "codex-history")
   local workspace = find_workspace(state)
   if not workspace then
     render_workspaces(state)
@@ -388,6 +409,7 @@ local function render_transcript(state)
     table.insert(highlights, { line = #lines, group = "DiagnosticWarn" })
   end
   replace_buffer(state, lines, {}, highlights)
+  set_view_filetype(state, "markdown")
   pcall(vim.api.nvim_win_set_cursor, 0, { 1, 0 })
 end
 

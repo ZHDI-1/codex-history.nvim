@@ -61,6 +61,9 @@ assert(
   end, 20),
   "answers-only transcript did not render"
 )
+assert(vim.bo.filetype == "markdown", "transcript did not enable Markdown highlighting")
+assert(vim.bo.modifiable == false)
+assert(vim.bo.readonly == true)
 
 vim.cmd("CodexHistoryFull")
 assert(
@@ -85,6 +88,9 @@ assert(
   end, 20),
   "editor export was not created"
 )
+
+vim.cmd("CodexHistoryBack")
+assert(vim.bo.filetype == "codex-history", "session list did not restore its filetype")
 
 assert(vim.fn.delete(export_dir, "rf") == 0, "could not remove temporary export directory")
 print("Neovim smoke test passed")

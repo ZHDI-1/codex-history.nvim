@@ -13,7 +13,9 @@ INTRODUCTION                                         *codex-history-introduction
 
 Codex History opens a read-only browser for workspaces, sessions, and session
 transcripts. The Neovim UI uses the same Rust parser and Markdown exporter as
-the codex-history terminal application.
+the codex-history terminal application. Transcript buffers use the `markdown`
+filetype and start Neovim's Markdown Tree-sitter parser when it is available.
+A missing parser does not prevent the transcript from opening.
 
 ===============================================================================
 SETUP                                                       *codex-history-setup*

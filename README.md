@@ -116,8 +116,11 @@ vim.opt.runtimepath:append("/absolute/path/to/history_exporter")
 require("codex_history").setup()
 ```
 
-Open it with `:CodexHistory`. Workspace, session, and transcript pages are
-ordinary `nofile` buffers with `modifiable=false` and `readonly=true`.
+Open it with `:CodexHistory`. Every page is an ordinary `nofile` buffer with
+`modifiable=false` and `readonly=true`. Transcript pages use the `markdown`
+filetype and ask Neovim to start its Markdown Tree-sitter parser, so prompts,
+final answers, and fenced code receive native Markdown highlighting. If the
+parser is not installed, the browser remains usable and falls back gracefully.
 
 | Neovim key | Action |
 | --- | --- |
