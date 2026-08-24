@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context, Result};
 
-use crate::model::{EventKind, Transcript};
+use crate::model::Transcript;
 
 pub fn export_answers(transcript: &Transcript, directory: &Path) -> Result<PathBuf> {
     fs::create_dir_all(directory)
@@ -55,49 +55,43 @@ pub fn render_markdown(transcript: &Transcript) -> String {
         "- **Session ID:** `{}`\n",
         escape_inline_code(&session.id)
     ));
-    output.push_str("- **View:** User prompts and final assistant answers only\n\n");
+    output.push_str("- **View:** Human turns, final answers, and interrupted-turn status\n\n");
 
-    let mut turn = 0;
-    let mut has_open_turn = false;
-    let mut open_turn_has_answer = false;
-
-    for event in &transcript.events {
-        match event.kind {
-            EventKind::User if event.include_in_clean => {
-                if has_open_turn && !open_turn_has_answer {
-                    output.push_str("_No final answer was recorded for this turn._\n\n");
-                }
-                turn += 1;
-                has_open_turn = true;
-                open_turn_has_answer = false;
-                output.push_str(&format!("---\n\n## Turn {turn}\n\n### User\n\n"));
-                output.push_str(event.clean_text.as_deref().expect("checked above").trim());
+    for (turn_index, turn) in transcript.turns.iter().enumerate() {
+        output.push_str(&format!(
+            "---\n\n## Turn {}\n\n- **Outcome:** `{}`\n\n",
+            turn_index + 1,
+            turn.outcome.label()
+        ));
+        for (prompt_index, prompt) in turn.prompts.iter().enumerate() {
+            output.push_str(if prompt_index == 0 {
+                "### User\n\n"
+            } else {
+                "### User · Steering or queued prompt\n\n"
+            });
+            output.push_str(prompt.text.trim());
+            output.push_str("\n\n");
+        }
+        if !turn.final_answers.is_empty() {
+            output.push_str("### Assistant\n\n");
+            for answer in &turn.final_answers {
+                output.push_str(answer.text.trim());
                 output.push_str("\n\n");
             }
-            EventKind::Answer if event.include_in_clean => {
-                if !has_open_turn {
-                    turn += 1;
-                    has_open_turn = true;
-                    output.push_str(&format!("---\n\n## Turn {turn}\n\n"));
-                }
-                if !open_turn_has_answer {
-                    output.push_str("### Assistant\n\n");
-                } else {
-                    output.push_str("\n\n");
-                }
-                output.push_str(event.text.trim());
-                output.push_str("\n\n");
-                open_turn_has_answer = true;
-            }
-            _ => {}
+        } else if let Some(partial) = &turn.partial_output {
+            output.push_str("### Assistant · Partial output\n\n");
+            output.push_str(partial.text.trim());
+            output.push_str("\n\n");
+        }
+        if let Some(status) = &turn.status {
+            output.push_str("### Status\n\n");
+            output.push_str(status.trim());
+            output.push_str("\n\n");
         }
     }
 
-    if has_open_turn && !open_turn_has_answer {
-        output.push_str("_No final answer was recorded for this turn._\n\n");
-    }
-    if turn == 0 {
-        output.push_str("_No user prompts or final answers were found in this session._\n");
+    if transcript.turns.is_empty() {
+        output.push_str("_No human conversation turns were found in this session._\n");
     }
     output
 }
@@ -146,7 +140,10 @@ fn escape_inline_code(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{SessionSummary, TranscriptEvent};
+    use crate::model::{
+        ConversationTurn, EventKind, SessionSummary, TranscriptDiagnostics, TranscriptEvent,
+        TurnOutcome,
+    };
 
     #[test]
     fn markdown_excludes_commentary_and_tools() {
@@ -163,28 +160,29 @@ mod tests {
                 size_bytes: 0,
                 prompts: vec![],
             },
-            events: vec![
-                TranscriptEvent {
+            events: vec![TranscriptEvent {
+                sequence: 1,
+                timestamp: None,
+                turn_id: Some("turn-1".to_owned()),
+                kind: EventKind::ToolCall,
+                title: Some("shell".to_owned()),
+                text: "secret procedure".to_owned(),
+                clean_text: None,
+            }],
+            clean_events: vec![],
+            turns: vec![ConversationTurn {
+                turn_id: Some("turn-1".to_owned()),
+                sequence: 0,
+                prompts: vec![TranscriptEvent {
                     sequence: 0,
                     timestamp: None,
                     turn_id: Some("turn-1".to_owned()),
                     kind: EventKind::User,
                     title: None,
-                    text: "injected\n\nactual".to_owned(),
-                    clean_text: Some("actual".to_owned()),
-                    include_in_clean: true,
-                },
-                TranscriptEvent {
-                    sequence: 1,
-                    timestamp: None,
-                    turn_id: Some("turn-1".to_owned()),
-                    kind: EventKind::ToolCall,
-                    title: Some("shell".to_owned()),
-                    text: "secret procedure".to_owned(),
+                    text: "actual".to_owned(),
                     clean_text: None,
-                    include_in_clean: false,
-                },
-                TranscriptEvent {
+                }],
+                final_answers: vec![TranscriptEvent {
                     sequence: 2,
                     timestamp: None,
                     turn_id: Some("turn-1".to_owned()),
@@ -192,9 +190,12 @@ mod tests {
                     title: None,
                     text: "done".to_owned(),
                     clean_text: None,
-                    include_in_clean: true,
-                },
-            ],
+                }],
+                partial_output: None,
+                outcome: TurnOutcome::Completed,
+                status: None,
+            }],
+            diagnostics: TranscriptDiagnostics::default(),
             malformed_lines: 0,
         };
         let markdown = render_markdown(&transcript);

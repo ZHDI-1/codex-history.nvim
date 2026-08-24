@@ -24,6 +24,31 @@ assert(vim.bo.filetype == "codex-history")
 assert(vim.bo.modifiable == false)
 assert(vim.bo.readonly == true)
 
+local function assert_buffer_map(lhs)
+  local mapping = vim.fn.maparg(lhs, "n", false, true)
+  assert(type(mapping) == "table" and mapping.buffer == 1, "missing buffer mapping: " .. lhs)
+end
+
+local leader = vim.g.mapleader or "\\"
+local expected_mappings = {
+  "<CR>",
+  "<BS>",
+  "q",
+  "?",
+  leader .. "co",
+  leader .. "cb",
+  leader .. "cr",
+  leader .. "ct",
+  leader .. "ce",
+}
+for _, lhs in ipairs(expected_mappings) do
+  assert_buffer_map(lhs)
+end
+for _, lhs in ipairs({ "l", "h", "r", "v", "f", "e" }) do
+  local mapping = vim.fn.maparg(lhs, "n", false, true)
+  assert(type(mapping) ~= "table" or mapping.buffer ~= 1, "unexpected direct buffer mapping: " .. lhs)
+end
+
 vim.api.nvim_win_set_cursor(0, { 5, 0 })
 vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
 assert(vim.api.nvim_buf_get_lines(0, 0, 1, false)[1]:find("demo"), "session list did not render")
@@ -32,7 +57,7 @@ vim.api.nvim_win_set_cursor(0, { 6, 0 })
 vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
 assert(
   vim.wait(5000, function()
-    return (vim.api.nvim_buf_get_lines(0, 2, 3, false)[1] or ""):find("PROMPTS") ~= nil
+    return (vim.api.nvim_buf_get_lines(0, 2, 3, false)[1] or ""):find("HUMAN TURNS") ~= nil
   end, 20),
   "answers-only transcript did not render"
 )
@@ -48,7 +73,7 @@ assert(
 vim.cmd("CodexHistoryAnswers")
 assert(
   vim.wait(5000, function()
-    return (vim.api.nvim_buf_get_lines(0, 2, 3, false)[1] or ""):find("PROMPTS") ~= nil
+    return (vim.api.nvim_buf_get_lines(0, 2, 3, false)[1] or ""):find("HUMAN TURNS") ~= nil
   end, 20),
   "answers-only mode did not return"
 )

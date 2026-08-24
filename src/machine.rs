@@ -59,6 +59,16 @@ pub fn transcript_value(transcript: &Transcript, mode: ViewMode) -> Value {
         "session": session_value(&transcript.session),
         "malformed_lines": transcript.malformed_lines,
         "answer_count": transcript.answer_count(),
+        "turn_count": transcript.turns.len(),
+        "diagnostics": {
+            "indexed_prompt_count": transcript.diagnostics.indexed_prompt_count,
+            "rollout_user_message_count": transcript.diagnostics.rollout_user_message_count,
+            "duplicate_indexed_prompts": transcript.diagnostics.duplicate_indexed_prompts,
+            "recovered_indexed_prompts": transcript.diagnostics.recovered_indexed_prompts,
+            "aborted_turns": transcript.diagnostics.aborted_turns,
+            "rolled_back_turns": transcript.diagnostics.rolled_back_turns,
+            "compacted_windows": transcript.diagnostics.compacted_windows,
+        },
         "events": events,
     })
 }

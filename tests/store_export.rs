@@ -33,14 +33,22 @@ fn machine_protocol_exposes_catalog_and_clean_transcript() {
     )
     .expect("machine transcript");
     assert_eq!(transcript["mode"], "answers");
-    assert_eq!(transcript["events"].as_array().unwrap().len(), 4);
-    assert!(
-        transcript["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|event| matches!(event["kind"].as_str(), Some("user" | "answer")))
-    );
+    assert_eq!(transcript["turn_count"], 3);
+    assert_eq!(transcript["events"].as_array().unwrap().len(), 7);
+    assert_eq!(transcript["diagnostics"]["rollout_user_message_count"], 3);
+    assert_eq!(transcript["diagnostics"]["duplicate_indexed_prompts"], 1);
+    assert_eq!(transcript["diagnostics"]["aborted_turns"], 1);
+    assert_eq!(transcript["diagnostics"]["rolled_back_turns"], 1);
+    assert_eq!(transcript["diagnostics"]["compacted_windows"], 1);
+    let kinds = transcript["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["kind"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(kinds.iter().filter(|kind| **kind == "user").count(), 3);
+    assert!(kinds.contains(&"commentary"));
+    assert!(kinds.contains(&"system"));
 }
 
 #[test]
@@ -88,10 +96,30 @@ fn scans_workspace_and_loads_both_transcript_views() {
             "Build the demo, please.",
             "The demo is ready.",
             "Now document it.",
-            "Documentation added."
+            "Documentation added.",
+            "Keep checking from my phone.",
+            "I found a partial lead.",
+            "Codex rolled this turn back. Its messages remain visible because the rollout log is append-only."
         ]
     );
     assert!(!clean.contains(&"internal delegated prompt"));
+    assert_eq!(transcript.turns.len(), 3);
+    assert_eq!(transcript.diagnostics.indexed_prompt_count, 4);
+    assert_eq!(transcript.diagnostics.rollout_user_message_count, 3);
+    assert_eq!(transcript.diagnostics.duplicate_indexed_prompts, 1);
+    assert_eq!(transcript.diagnostics.recovered_indexed_prompts, 0);
+    assert_eq!(transcript.diagnostics.aborted_turns, 1);
+    assert_eq!(transcript.diagnostics.rolled_back_turns, 1);
+    assert_eq!(transcript.diagnostics.compacted_windows, 1);
+    assert_eq!(
+        transcript
+            .events
+            .iter()
+            .filter(|event| event.text == "The demo is ready.")
+            .count(),
+        1,
+        "event_msg and response_item copies should be deduplicated"
+    );
 }
 
 #[test]
@@ -115,6 +143,9 @@ fn exports_without_overwriting_existing_history() {
     let markdown = std::fs::read_to_string(first).expect("read export");
     assert!(markdown.contains("Build the demo, please."));
     assert!(markdown.contains("The demo is ready."));
+    assert!(markdown.contains("Keep checking from my phone."));
+    assert!(markdown.contains("I found a partial lead."));
+    assert!(markdown.contains("rolled this turn back"));
     assert!(!markdown.contains("cargo test"));
     assert!(!markdown.contains("internal delegated prompt"));
 }

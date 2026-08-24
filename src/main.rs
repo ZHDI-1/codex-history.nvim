@@ -36,7 +36,7 @@ struct Cli {
     #[arg(long, global = true)]
     active_only: bool,
 
-    /// Open transcripts in full mode instead of prompts + final answers
+    /// Open transcripts in full mode instead of reconstructed human turns
     #[arg(long)]
     full: bool,
 
@@ -56,7 +56,7 @@ enum CliCommand {
         #[arg(long, value_enum, default_value_t = TranscriptMode::Answers)]
         mode: TranscriptMode,
     },
-    /// Export prompts and final answers, then print the result as JSON
+    /// Export reconstructed human turns, then print the result as JSON
     Export {
         /// Session ID from the catalog command
         session_id: String,

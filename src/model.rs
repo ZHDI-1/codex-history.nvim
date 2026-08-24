@@ -2,6 +2,12 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Local, Utc};
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexedPrompt {
+    pub timestamp_secs: Option<i64>,
+    pub text: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionSummary {
     pub id: String,
@@ -13,14 +19,14 @@ pub struct SessionSummary {
     pub agent_path: Option<String>,
     pub archived: bool,
     pub size_bytes: u64,
-    pub prompts: Vec<String>,
+    pub prompts: Vec<IndexedPrompt>,
 }
 
 impl SessionSummary {
     pub fn title(&self) -> String {
         self.prompts
             .first()
-            .map(|prompt| one_line(prompt, 84))
+            .map(|prompt| one_line(&prompt.text, 84))
             .filter(|title| !title.is_empty())
             .or_else(|| {
                 self.agent_path
@@ -120,34 +126,74 @@ pub struct TranscriptEvent {
     pub title: Option<String>,
     pub text: String,
     pub clean_text: Option<String>,
-    pub include_in_clean: bool,
 }
 
 impl TranscriptEvent {
-    pub fn displayed_text(&self, mode: ViewMode) -> &str {
-        if mode == ViewMode::AnswersOnly && self.kind == EventKind::User {
-            self.clean_text.as_deref().unwrap_or(&self.text)
-        } else {
-            &self.text
+    pub fn displayed_text(&self, _mode: ViewMode) -> &str {
+        &self.text
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TurnOutcome {
+    Completed,
+    Aborted,
+    RolledBack,
+    InProgress,
+    #[default]
+    Unknown,
+}
+
+impl TurnOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Aborted => "aborted",
+            Self::RolledBack => "rolled_back",
+            Self::InProgress => "in_progress",
+            Self::Unknown => "unknown",
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct ConversationTurn {
+    pub turn_id: Option<String>,
+    pub sequence: usize,
+    pub prompts: Vec<TranscriptEvent>,
+    pub final_answers: Vec<TranscriptEvent>,
+    pub partial_output: Option<TranscriptEvent>,
+    pub outcome: TurnOutcome,
+    pub status: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TranscriptDiagnostics {
+    pub indexed_prompt_count: usize,
+    pub rollout_user_message_count: usize,
+    pub duplicate_indexed_prompts: usize,
+    pub recovered_indexed_prompts: usize,
+    pub aborted_turns: usize,
+    pub rolled_back_turns: usize,
+    pub compacted_windows: usize,
 }
 
 #[derive(Clone, Debug)]
 pub struct Transcript {
     pub session: SessionSummary,
     pub events: Vec<TranscriptEvent>,
+    pub clean_events: Vec<TranscriptEvent>,
+    pub turns: Vec<ConversationTurn>,
+    pub diagnostics: TranscriptDiagnostics,
     pub malformed_lines: usize,
 }
 
 impl Transcript {
-    pub fn visible_events(&self, mode: ViewMode) -> impl Iterator<Item = &TranscriptEvent> {
-        self.events.iter().filter(move |event| match mode {
-            ViewMode::Full => true,
-            ViewMode::AnswersOnly => {
-                matches!(event.kind, EventKind::User | EventKind::Answer) && event.include_in_clean
-            }
-        })
+    pub fn visible_events(&self, mode: ViewMode) -> std::slice::Iter<'_, TranscriptEvent> {
+        match mode {
+            ViewMode::Full => self.events.iter(),
+            ViewMode::AnswersOnly => self.clean_events.iter(),
+        }
     }
 
     pub fn answer_count(&self) -> usize {

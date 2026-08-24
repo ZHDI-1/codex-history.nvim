@@ -2,18 +2,18 @@
 
 A fast terminal and Neovim browser for local Codex sessions. Both interfaces
 share one Rust backend that groups sessions by workspace, opens complete
-transcripts, switches to a clean prompt-and-answer view, and exports that clean
-history as Markdown.
+transcripts, reconstructs clean human turns (including interrupted Remote
+turns), and exports that clean history as Markdown.
 
 ```text
 Codex home
-  ├─ history.jsonl ───────────────> typed prompt index
-  └─ sessions/**/*.jsonl ─────────> workspace + session catalog
+  ├─ sessions/**/*.jsonl ─────────> authoritative events + turn lifecycle
+  └─ history.jsonl ───────────────> fallback prompt index + consistency check
                                          │
                                          └─ shared Rust backend
                                               ├─ ratatui interface
                                               ├─ JSON protocol ──> Neovim interface
-                                              └─ prompts + final answers ──> Markdown
+                                              └─ reconstructed turns ──> Markdown
 ```
 
 The app reads session files locally. It does not call an API or send transcript
@@ -27,9 +27,11 @@ content over the network.
   when it is opened.
 - Shows user, developer, progress, readable reasoning, tool-call, tool-result,
   system, and final-answer events in full mode.
-- Shows only the human user's typed prompt and that turn's final assistant
-  answer in clean mode. Internal delegated prompts, progress messages,
-  reasoning, and tools are excluded.
+- Shows human prompts and final answers in clean mode. Aborted, rolled-back, and
+  still-running turns retain their latest partial assistant output and an
+  explicit status instead of disappearing.
+- Excludes internal delegated prompts, developer context, reasoning, and tools
+  from clean mode while retaining them in full mode.
 - Exports the same clean view to structured Markdown with one section per turn.
 - Never overwrites an existing export; a numeric suffix is chosen when needed.
 - Tolerates unknown event types, malformed JSONL records, missing prompt indexes,
@@ -119,14 +121,17 @@ ordinary `nofile` buffers with `modifiable=false` and `readonly=true`.
 
 | Neovim key | Action |
 | --- | --- |
-| `Enter`, `l` | Open the workspace or session under the cursor |
-| `Backspace`, `h` | Go back |
-| `r` | Refresh the current view |
-| `v`, `f` | Toggle full and answers-only transcript modes |
-| `e` | Export prompts + final answers |
+| `Enter`, `<leader>co` | Open the workspace or session under the cursor |
+| `Backspace`, `<leader>cb` | Go back |
+| `<leader>cr` | Refresh the current view |
+| `<leader>ct` | Toggle full and clean-turn transcript modes |
+| `<leader>ce` | Export reconstructed human turns |
 | `/`, `n`, `N` | Use native Neovim search |
 | `?` | Open help |
 | `q` | Close the browser |
+
+The plugin intentionally does not claim direct `l`, `h`, `r`, `v`, `f`, or
+`e` mappings. Set `mappings = false` to disable all plugin mappings.
 
 The same actions are available as commands:
 
@@ -152,22 +157,56 @@ codex-history export SESSION_ID
 ```
 
 This keeps parsing and clean-turn classification in Rust instead of duplicating
-Codex's evolving JSONL rules in Lua. It also gives other editor integrations a
-small backend they can reuse.
+Codex's evolving JSONL rules in Lua. Transcript responses also include
+`turn_count` and a `diagnostics` object for index duplicates, recovered prompts,
+aborted/rolled-back turns, and compacted windows.
 
 ## Transcript compatibility
 
-Codex's on-disk event format can evolve, so the parser is intentionally
-discriminator-based rather than tied to one fully deserialized schema. Known
-events are rendered semantically and unknown records are ignored. Malformed
-records are counted and reported in the transcript footer without hiding the
-rest of the session.
+Codex's on-disk event format can evolve, so the parser is discriminator-based
+rather than tied to one fully deserialized schema. Every file is JSON Lines:
+one JSON object per line, normally with top-level `timestamp`, `type`, and
+`payload` fields. The records currently used are:
 
-The clean view uses `history.jsonl` to identify prompts actually typed by the
-human user. It then associates final answers through the recorded turn ID,
-falling back to event order for older records. If the prompt index is absent,
-the parser falls back to user-role message content so older histories remain
-usable.
+- `session_meta`: session ID, start time, working directory, source, CLI
+  version, and subagent identity. This drives the catalog.
+- `response_item`: semantic conversation items. Message items contain `role`,
+  `content[]`, and sometimes `phase`; reasoning and tool items use their own
+  payload shapes. A turn ID may be carried in
+  `internal_chat_message_metadata_passthrough.turn_id`.
+- `event_msg`: a second event stream containing `user_message` and
+  `agent_message`, plus lifecycle records such as `task_started`,
+  `task_complete`, `turn_aborted`, and `thread_rolled_back`.
+- `compacted`: marks a context-window replacement. Earlier JSONL records are
+  still present and remain visible in full mode.
+
+`history.jsonl` is not a transcript. Each usable row is a small prompt-index
+entry with `session_id`, Unix-seconds `ts`, and `text`. Remote/steering flows can
+write the same text more than once, so its row count must not be treated as the
+number of conversation turns.
+
+The current clean-view filter works in this order:
+
+1. Parse `sessions/**/*.jsonl` as the authoritative append-only event stream.
+2. Use rollout `event_msg.user_message` records as evidence of human input and
+   match them to corresponding user-role `response_item` records. The latter
+   supplies the turn ID; the former supplies the clean text without injected
+   context.
+3. Consume one matching `history.jsonl` row as a consistency check. Repeated
+   index rows are counted and ignored. An unmatched index prompt is recovered
+   only as a fallback.
+4. Deduplicate nearby `event_msg`/`response_item` copies with the same semantic
+   kind and text, then group prompts by turn ID. Sequence fallback is used only
+   for older events that have no turn ID.
+5. Attach final answers to their turn. If a turn was aborted, rolled back, or
+   left in progress without a final answer, keep its latest commentary as
+   partial output and add a visible status event.
+6. Omit developer/system context, unmatched internal user messages, reasoning,
+   and tools from clean mode. Full mode keeps the semantic rollout events and
+   lifecycle markers.
+
+Known records are rendered semantically, unknown records are ignored, and
+malformed lines are counted without hiding the rest of the session.
 
 Reasoning content that Codex stores only in encrypted form cannot be decoded by
 this app; full mode marks those reasoning steps instead of pretending their text
@@ -184,7 +223,9 @@ cargo build && nvim --headless -u NONE -l tests/nvim_smoke.lua
 ```
 
 The integration fixture covers metadata scanning, malformed-record recovery,
-primary/subagent identity, internal delegated prompts, both transcript modes,
-the editor JSON protocol, final-answer pairing, and non-overwriting exports. A
-headless Neovim smoke test additionally covers workspace/session navigation,
-both mode commands, read-only buffers, and editor-triggered export.
+primary/subagent identity, duplicate event streams, duplicated prompt-index
+rows, Remote-style steering, abort/rollback lifecycle, compaction, partial
+output, both transcript modes, the editor JSON protocol, final-answer pairing,
+and non-overwriting exports. A headless Neovim smoke test additionally covers
+workspace/session navigation, buffer-local keymaps, both mode commands,
+read-only buffers, and editor-triggered export.

@@ -1,12 +1,29 @@
 {"timestamp":"2026-08-21T10:00:00Z","type":"session_meta","payload":{"session_id":"11111111-1111-4111-8111-111111111111","timestamp":"2026-08-21T10:00:00Z","cwd":"/work/demo","source":"cli","cli_version":"0.147.0"}}
 {"timestamp":"2026-08-21T10:00:01Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"Repository instructions"}]}}
-{"timestamp":"2026-08-21T10:00:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment>fixture</environment>"},{"type":"input_text","text":"Build the demo, please."}]}}
-{"timestamp":"2026-08-21T10:00:03Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"I am checking the project."}]}}
-{"timestamp":"2026-08-21T10:00:04Z","type":"response_item","payload":{"type":"reasoning","summary":[],"encrypted_content":"opaque"}}
-{"timestamp":"2026-08-21T10:00:05Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"cmd\":\"cargo test\"}","call_id":"call-1"}}
-{"timestamp":"2026-08-21T10:00:06Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"all tests passed"}}
-{"timestamp":"2026-08-21T10:00:07Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"The demo is ready."}]}}
+{"timestamp":"2026-08-21T10:00:02Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1","started_at":1787306402}}
+{"timestamp":"2026-08-21T10:00:03Z","type":"event_msg","payload":{"type":"user_message","message":"Build the demo, please.","images":[],"local_images":[],"text_elements":[]}}
+{"timestamp":"2026-08-21T10:00:04Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment>fixture</environment>"},{"type":"input_text","text":"Build the demo, please."}],"internal_chat_message_metadata_passthrough":{"turn_id":"turn-1"}}}
+{"timestamp":"2026-08-21T10:00:05Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"I am checking the project."}],"internal_chat_message_metadata_passthrough":{"turn_id":"turn-1"}}}
+{"timestamp":"2026-08-21T10:00:06Z","type":"event_msg","payload":{"type":"agent_message","phase":"commentary","message":"I am checking the project."}}
+{"timestamp":"2026-08-21T10:00:07Z","type":"response_item","payload":{"type":"reasoning","summary":[],"encrypted_content":"opaque","internal_chat_message_metadata_passthrough":{"turn_id":"turn-1"}}}
+{"timestamp":"2026-08-21T10:00:08Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"cmd\":\"cargo test\"}","call_id":"call-1","internal_chat_message_metadata_passthrough":{"turn_id":"turn-1"}}}
+{"timestamp":"2026-08-21T10:00:09Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"all tests passed","internal_chat_message_metadata_passthrough":{"turn_id":"turn-1"}}}
+{"timestamp":"2026-08-21T10:00:10Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"The demo is ready."}],"internal_chat_message_metadata_passthrough":{"turn_id":"turn-1"}}}
+{"timestamp":"2026-08-21T10:00:11Z","type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":"The demo is ready."}}
+{"timestamp":"2026-08-21T10:00:12Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","completed_at":1787306412,"duration_ms":10000,"last_agent_message":"The demo is ready."}}
 this is deliberately malformed
-{"timestamp":"2026-08-21T10:00:08Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"internal delegated prompt"}]}}
-{"timestamp":"2026-08-21T10:00:09Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Now document it."}]}}
-{"timestamp":"2026-08-21T10:00:10Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Documentation added."}]}}
+{"timestamp":"2026-08-21T10:00:13Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"internal delegated prompt"}],"internal_chat_message_metadata_passthrough":{"turn_id":"internal-turn"}}}
+{"timestamp":"2026-08-21T10:00:14Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2","started_at":1787306414}}
+{"timestamp":"2026-08-21T10:00:15Z","type":"event_msg","payload":{"type":"user_message","message":"Now document it.","images":[],"local_images":[],"text_elements":[]}}
+{"timestamp":"2026-08-21T10:00:16Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Now document it."}],"internal_chat_message_metadata_passthrough":{"turn_id":"turn-2"}}}
+{"timestamp":"2026-08-21T10:00:17Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Documentation added."}],"internal_chat_message_metadata_passthrough":{"turn_id":"turn-2"}}}
+{"timestamp":"2026-08-21T10:00:18Z","type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":"Documentation added."}}
+{"timestamp":"2026-08-21T10:00:19Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-2","completed_at":1787306419,"duration_ms":5000,"last_agent_message":"Documentation added."}}
+{"timestamp":"2026-08-21T10:00:20Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-3","started_at":1787306420}}
+{"timestamp":"2026-08-21T10:00:21Z","type":"event_msg","payload":{"type":"user_message","message":"Keep checking from my phone.","images":[],"local_images":[],"text_elements":[]}}
+{"timestamp":"2026-08-21T10:00:22Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Keep checking from my phone."}],"internal_chat_message_metadata_passthrough":{"turn_id":"turn-3"}}}
+{"timestamp":"2026-08-21T10:00:23Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"I found a partial lead."}],"internal_chat_message_metadata_passthrough":{"turn_id":"turn-3"}}}
+{"timestamp":"2026-08-21T10:00:24Z","type":"event_msg","payload":{"type":"agent_message","phase":"commentary","message":"I found a partial lead."}}
+{"timestamp":"2026-08-21T10:00:25Z","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-3","completed_at":1787306425,"duration_ms":5000,"reason":"steered"}}
+{"timestamp":"2026-08-21T10:00:26Z","type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}}
+{"timestamp":"2026-08-21T10:00:27Z","type":"compacted","payload":{"window_id":"window-2","window_number":2,"previous_window_id":"window-1","first_window_id":"window-1","replacement_history":[],"message":"Context compacted"}}

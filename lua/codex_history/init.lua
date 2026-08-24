@@ -306,6 +306,27 @@ local transcript_highlights = {
   system = "CodexHistorySystem",
 }
 
+local function transcript_summary(data)
+  local diagnostics = data.diagnostics or {}
+  local parts = {
+    string.format("%d human turn(s)", data.turn_count or 0),
+    string.format("%d final answer(s)", data.answer_count or 0),
+  }
+  local exceptional = {
+    { diagnostics.aborted_turns, "aborted" },
+    { diagnostics.rolled_back_turns, "rolled back" },
+    { diagnostics.compacted_windows, "compacted window(s)" },
+    { diagnostics.duplicate_indexed_prompts, "duplicate index prompt(s) ignored" },
+    { diagnostics.recovered_indexed_prompts, "prompt(s) recovered from history.jsonl" },
+  }
+  for _, item in ipairs(exceptional) do
+    if (item[1] or 0) > 0 then
+      table.insert(parts, string.format("%d %s", item[1], item[2]))
+    end
+  end
+  return table.concat(parts, " · ")
+end
+
 local function render_transcript(state)
   state.view = "transcript"
   local data = state.transcript
@@ -313,18 +334,20 @@ local function render_transcript(state)
     return
   end
   local session = data.session
-  local mode_label = data.mode == "full" and "FULL TRANSCRIPT" or "PROMPTS + FINAL ANSWERS"
+  local mode_label = data.mode == "full" and "FULL TRANSCRIPT" or "HUMAN TURNS + ANSWERS / STATUS"
   local lines = {
     "CODEX HISTORY  /  " .. session.title,
     "",
     string.format("%s  ·  %s", mode_label, session.started or "unknown"),
     session.workspace .. "  ·  " .. session.id,
+    transcript_summary(data),
     "",
   }
   local highlights = {
     { line = 1, group = "CodexHistoryTitle" },
     { line = 3, group = "CodexHistoryMeta" },
     { line = 4, group = "CodexHistoryMeta" },
+    { line = 5, group = "CodexHistoryMeta" },
   }
 
   for _, event in ipairs(data.events or {}) do
@@ -467,19 +490,19 @@ local function show_help()
   local lines = {
     "Codex History",
     "",
-    "<CR>, l     Open workspace/session",
-    "<BS>, h     Go back",
-    "q           Close browser",
-    "r           Refresh current view",
-    "v, f        Toggle full / answers-only transcript",
-    "e           Export prompts + final answers",
-    "/, n, N     Native Neovim search / next / previous",
-    "?           This help",
+    "<CR>, <leader>co  Open workspace/session",
+    "<BS>, <leader>cb  Go back",
+    "q                 Close browser",
+    "<leader>cr        Refresh current view",
+    "<leader>ct        Toggle full / clean transcript",
+    "<leader>ce        Export human turns",
+    "/, n, N           Native Neovim search / next / previous",
+    "?                 This help",
     "",
     "Commands: :CodexHistoryFull, :CodexHistoryAnswers,",
     "          :CodexHistoryToggle, :CodexHistoryExport",
     "",
-    "Press q or <Esc> to close",
+    "Press q to close",
   }
   local width = math.max(20, math.min(64, vim.o.columns - 4))
   local height = math.max(4, math.min(#lines, vim.o.lines - 4))
@@ -505,7 +528,6 @@ local function show_help()
     end
   end
   vim.keymap.set("n", "q", close, { buffer = buf, silent = true })
-  vim.keymap.set("n", "<Esc>", close, { buffer = buf, silent = true })
 end
 
 local function install_mappings(state)
@@ -523,28 +545,25 @@ local function install_mappings(state)
   vim.keymap.set("n", "<CR>", function()
     activate(state)
   end, opts("open"))
-  vim.keymap.set("n", "l", function()
+  vim.keymap.set("n", "<leader>co", function()
     activate(state)
   end, opts("open"))
   vim.keymap.set("n", "<BS>", function()
     go_back(state)
   end, opts("back"))
-  vim.keymap.set("n", "h", function()
+  vim.keymap.set("n", "<leader>cb", function()
     go_back(state)
   end, opts("back"))
   vim.keymap.set("n", "q", function()
     pcall(vim.api.nvim_buf_delete, state.buf, { force = true })
   end, opts("close"))
-  vim.keymap.set("n", "r", function()
+  vim.keymap.set("n", "<leader>cr", function()
     refresh(state)
   end, opts("refresh"))
-  vim.keymap.set("n", "v", function()
+  vim.keymap.set("n", "<leader>ct", function()
     toggle_mode(state)
   end, opts("toggle transcript mode"))
-  vim.keymap.set("n", "f", function()
-    toggle_mode(state)
-  end, opts("toggle transcript mode"))
-  vim.keymap.set("n", "e", function()
+  vim.keymap.set("n", "<leader>ce", function()
     export_current(state)
   end, opts("export answers"))
   vim.keymap.set("n", "?", show_help, opts("help"))
@@ -663,7 +682,7 @@ function M._register_commands()
   vim.api.nvim_create_user_command(
     "CodexHistoryAnswers",
     M.answers,
-    { desc = "Show prompts and final answers" }
+    { desc = "Show reconstructed human turns" }
   )
   vim.api.nvim_create_user_command(
     "CodexHistoryToggle",
@@ -675,7 +694,7 @@ function M._register_commands()
   end, {
     nargs = "?",
     complete = "dir",
-    desc = "Export prompts and final answers to Markdown",
+    desc = "Export reconstructed human turns to Markdown",
   })
 end
 

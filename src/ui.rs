@@ -248,19 +248,34 @@ fn draw_sessions(frame: &mut Frame<'_>, app: &App, area: Rect) {
 fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let mode = match app.view_mode {
         ViewMode::Full => " FULL TRANSCRIPT ",
-        ViewMode::AnswersOnly => " PROMPTS + FINAL ANSWERS ",
+        ViewMode::AnswersOnly => " HUMAN TURNS + ANSWERS / STATUS ",
     };
     let counts = app.transcript.as_ref().map(|transcript| {
-        format!(
-            " {} answers · {}{} ",
-            transcript.answer_count(),
+        let diagnostics = &transcript.diagnostics;
+        let mut parts = vec![
+            format!("{} human turns", transcript.turns.len()),
+            format!("{} final answers", transcript.answer_count()),
             human_bytes(transcript.session.size_bytes),
-            if transcript.malformed_lines > 0 {
-                format!(" · {} skipped records", transcript.malformed_lines)
-            } else {
-                String::new()
+        ];
+        for (count, label) in [
+            (diagnostics.aborted_turns, "aborted"),
+            (diagnostics.rolled_back_turns, "rolled back"),
+            (diagnostics.compacted_windows, "compacted windows"),
+            (
+                diagnostics.duplicate_indexed_prompts,
+                "duplicate index prompts ignored",
+            ),
+            (
+                diagnostics.recovered_indexed_prompts,
+                "prompts recovered from history.jsonl",
+            ),
+            (transcript.malformed_lines, "skipped records"),
+        ] {
+            if count > 0 {
+                parts.push(format!("{count} {label}"));
             }
-        )
+        }
+        format!(" {} ", parts.join(" · "))
     });
     let block = Block::default()
         .borders(Borders::ALL)
@@ -335,7 +350,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 " ↑↓/jk move   Enter open   / filter   c clear   r refresh   Esc back   ? help   q quit"
             }
             Screen::Transcript => {
-                " ↑↓/jk scroll   v view   / search   n next   e export answers   r reload   Esc back   ? help"
+                " ↑↓/jk scroll   v view   / search   n next   e export turns   r reload   Esc back   ? help"
             }
         };
         Line::styled(hints, Style::default().fg(MUTED))
@@ -364,10 +379,10 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
         Line::raw("  /                  Filter lists or search transcript"),
         Line::raw("  n / N              Next / previous transcript match"),
         Line::raw("  c                  Clear active filter/search"),
-        Line::raw("  v or f             Toggle full / answers-only view"),
+        Line::raw("  v or f             Toggle full / clean-turn view"),
         Line::raw(""),
         Line::styled("Session actions", Style::default().fg(ACCENT).bold()),
-        Line::raw("  e                  Export prompts + final answers to Markdown"),
+        Line::raw("  e                  Export human turns and interrupted status"),
         Line::raw("  r                  Refresh catalog or reload transcript"),
         Line::raw("  q / Ctrl+C         Quit"),
         Line::raw(""),
