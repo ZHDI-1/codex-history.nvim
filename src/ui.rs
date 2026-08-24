@@ -347,10 +347,10 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     } else {
         let hints = match app.screen {
             Screen::Workspaces | Screen::Sessions => {
-                " ↑↓/jk move   Enter open   / filter   c clear   r refresh   Esc back   ? help   q quit"
+                " ↑↓/jk move   Enter open   / filter   s/S scoped/global fzf   r refresh   ? help   q quit"
             }
             Screen::Transcript => {
-                " ↑↓/jk scroll   v view   / search   n next   e export turns   r reload   Esc back   ? help"
+                " ↑↓/jk scroll   v view   / search   s/S scoped/global fzf   n next   e export   ? help"
             }
         };
         Line::styled(hints, Style::default().fg(MUTED))
@@ -377,6 +377,8 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
         Line::raw(""),
         Line::styled("Find and view", Style::default().fg(ACCENT).bold()),
         Line::raw("  /                  Filter lists or search transcript"),
+        Line::raw("  s                  Fuzzy-pick within the current filtered scope"),
+        Line::raw("  S                  Fuzzy-search events across every session"),
         Line::raw("  n / N              Next / previous transcript match"),
         Line::raw("  c                  Clear active filter/search"),
         Line::raw("  v or f             Toggle full / clean-turn view"),

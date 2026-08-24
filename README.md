@@ -38,12 +38,19 @@ content over the network.
   missing archived directories, and sessions written by older formats.
 - Supports list filters, transcript search, mouse-wheel scrolling, responsive
   detail panels, and safe terminal restoration after ordinary errors or panics.
+- Provides scoped and global fzf pickers. Scoped search respects the current
+  list filter or clean/full transcript mode; global search scans every session
+  using the current transcript mode.
 - Includes an asynchronous, read-only Neovim browser with native Vim search,
   buffer-local navigation, transcript-mode commands, and export commands.
 
 ## Install and run
 
 Rust 1.88 or newer is required.
+
+The terminal fuzzy picker requires the `fzf` executable. Neovim uses
+`fzf-lua` when available and falls back to `vim.ui.select`, so `fzf-lua` remains
+an optional integration rather than a hard plugin dependency.
 
 ```bash
 cargo install --git https://github.com/ZHDI-1/codex-history.nvim
@@ -77,6 +84,8 @@ transcript the initial view.
 | `Esc`, `h` | Go back |
 | `PgUp` / `PgDn`, `g` / `G` | Page, jump to top, or jump to bottom |
 | `/` | Filter the current list or search a transcript |
+| `s` | Fzf-search the current filtered scope |
+| `S` | Fzf-search events across all sessions |
 | `n` / `N` | Move to the next or previous transcript match |
 | `c` | Clear the active filter or search |
 | `v`, `f` | Toggle full transcript and prompts + final answers |
@@ -103,6 +112,7 @@ repository on Neovim's runtime path. For a local `lazy.nvim` setup:
       -- active_only = false,
       -- open_cmd = "tabnew",
       -- mappings = true,
+      -- fzf_lua_opts = {}, -- merged into the scoped/global picker options
     })
   end,
 }
@@ -129,12 +139,14 @@ parser is not installed, the browser remains usable and falls back gracefully.
 | `<leader>cr` | Refresh the current view |
 | `<leader>ct` | Toggle full and clean-turn transcript modes |
 | `<leader>ce` | Export reconstructed human turns |
+| `<leader>cs` | Fzf-search the current scope |
+| `<leader>cS` | Fzf-search all sessions |
 | `/`, `n`, `N` | Use native Neovim search |
 | `?` | Open help |
 | `q` | Close the browser |
 
-The plugin intentionally does not claim direct `l`, `h`, `r`, `v`, `f`, or
-`e` mappings. Set `mappings = false` to disable all plugin mappings.
+The plugin intentionally does not claim direct `l`, `h`, `r`, `v`, `f`, `e`,
+`s`, or `S` mappings. Set `mappings = false` to disable all plugin mappings.
 
 The same actions are available as commands:
 
@@ -144,6 +156,8 @@ The same actions are available as commands:
 - `:CodexHistoryExport [directory]`
 - `:CodexHistoryRefresh`
 - `:CodexHistoryBack`
+- `:CodexHistorySearch`
+- `:CodexHistorySearchAll`
 
 Run `:help codex-history` for the complete plugin help.
 
@@ -156,10 +170,14 @@ JSON and do not require a TTY:
 codex-history catalog
 codex-history transcript SESSION_ID --mode answers
 codex-history transcript SESSION_ID --mode full
+codex-history search --mode answers
+codex-history search --mode full
 codex-history export SESSION_ID
 ```
 
-This keeps parsing and clean-turn classification in Rust instead of duplicating
+The `search` command emits global fuzzy-search candidates; it deliberately
+applies the same full/clean event selection used by an opened transcript. This
+keeps parsing and clean-turn classification in Rust instead of duplicating
 Codex's evolving JSONL rules in Lua. Transcript responses also include
 `turn_count` and a `diagnostics` object for index duplicates, recovered prompts,
 aborted/rolled-back turns, and compacted windows.

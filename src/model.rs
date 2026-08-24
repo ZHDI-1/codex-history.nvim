@@ -179,6 +179,18 @@ pub struct TranscriptDiagnostics {
 }
 
 #[derive(Clone, Debug)]
+pub struct SearchCandidate {
+    pub session_id: String,
+    pub session_title: String,
+    pub workspace: String,
+    pub started: String,
+    pub event_index: usize,
+    pub kind: EventKind,
+    pub event_title: Option<String>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct Transcript {
     pub session: SessionSummary,
     pub events: Vec<TranscriptEvent>,

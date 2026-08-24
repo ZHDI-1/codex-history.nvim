@@ -52,6 +52,34 @@ fn machine_protocol_exposes_catalog_and_clean_transcript() {
 }
 
 #[test]
+fn machine_protocol_exposes_global_clean_search_candidates() {
+    let source = CodexSource {
+        home: fixture_home(),
+        include_archived: true,
+    };
+    let search = machine::search(&source, ViewMode::AnswersOnly).expect("global search");
+    assert_eq!(search["protocol_version"], 1);
+    assert_eq!(search["mode"], "answers");
+    assert!(search["warnings"].as_array().unwrap().is_empty());
+    assert_eq!(search["candidates"].as_array().unwrap().len(), 9);
+    assert!(
+        search["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate["text"] == "I found a partial lead."
+                && candidate["session_id"] == "11111111-1111-4111-8111-111111111111")
+    );
+    assert!(
+        search["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|candidate| candidate["kind"] != "tool_call")
+    );
+}
+
+#[test]
 fn scans_workspace_and_loads_both_transcript_views() {
     let source = CodexSource {
         home: fixture_home(),

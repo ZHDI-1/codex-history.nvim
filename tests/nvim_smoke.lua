@@ -2,6 +2,16 @@ local root = vim.env.CODEX_HISTORY_ROOT or vim.fn.getcwd()
 local backend = vim.env.CODEX_HISTORY_BACKEND or (root .. "/target/debug/codex-history")
 local fixture = root .. "/tests/fixtures/codex-home"
 local export_dir = vim.fn.tempname()
+local fzf_calls = {}
+
+package.preload["fzf-lua"] = function()
+  return {
+    fzf_exec = function(entries, opts)
+      fzf_calls[#fzf_calls + 1] = { entries = entries, opts = opts }
+      opts.fn_selected({ entries[1] }, opts)
+    end,
+  }
+end
 
 assert(vim.fn.executable(backend) == 1, "build the codex-history binary before this test")
 assert(vim.fn.mkdir(export_dir, "p") == 1, "could not create temporary export directory")
@@ -40,11 +50,13 @@ local expected_mappings = {
   leader .. "cr",
   leader .. "ct",
   leader .. "ce",
+  leader .. "cs",
+  leader .. "cS",
 }
 for _, lhs in ipairs(expected_mappings) do
   assert_buffer_map(lhs)
 end
-for _, lhs in ipairs({ "l", "h", "r", "v", "f", "e" }) do
+for _, lhs in ipairs({ "l", "h", "r", "v", "f", "e", "s", "S" }) do
   local mapping = vim.fn.maparg(lhs, "n", false, true)
   assert(type(mapping) ~= "table" or mapping.buffer ~= 1, "unexpected direct buffer mapping: " .. lhs)
 end
@@ -80,6 +92,22 @@ assert(
   end, 20),
   "answers-only mode did not return"
 )
+
+vim.cmd("CodexHistorySearch")
+assert(vim.wait(5000, function()
+  return #fzf_calls == 1
+end, 20), "scoped fzf-lua search did not run")
+assert(#fzf_calls[1].entries == 7, "scoped search ignored the clean transcript mode")
+assert(fzf_calls[1].opts.fzf_opts["--with-nth"] == "2", "picker metadata was not hidden")
+
+vim.cmd("CodexHistorySearchAll")
+assert(vim.wait(5000, function()
+  return #fzf_calls == 2
+end, 20), "global fzf-lua search did not run")
+assert(#fzf_calls[2].entries == 9, "global search did not include every clean session event")
+assert(vim.wait(5000, function()
+  return (vim.api.nvim_buf_get_lines(0, 2, 3, false)[1] or ""):find("HUMAN TURNS") ~= nil
+end, 20), "global search selection did not open its transcript")
 
 vim.cmd("CodexHistoryExport " .. vim.fn.fnameescape(export_dir))
 assert(

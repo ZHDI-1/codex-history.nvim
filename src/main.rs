@@ -1,13 +1,14 @@
 use std::{
-    io::{self, IsTerminal, stdout},
+    io::{self, IsTerminal, Write, stdout},
     path::PathBuf,
+    process::{Command, Stdio},
     time::Duration,
 };
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use codex_history::{
-    app::{App, AppAction},
+    app::{App, AppAction, FuzzyRequest},
     export, machine,
     model::ViewMode,
     store::{self, CodexSource},
@@ -56,6 +57,12 @@ enum CliCommand {
         #[arg(long, value_enum, default_value_t = TranscriptMode::Answers)]
         mode: TranscriptMode,
     },
+    /// Print fuzzy-search candidates across every session as JSON
+    Search {
+        /// Transcript visibility mode used to build candidates
+        #[arg(long, value_enum, default_value_t = TranscriptMode::Answers)]
+        mode: TranscriptMode,
+    },
     /// Export reconstructed human turns, then print the result as JSON
     Export {
         /// Session ID from the catalog command
@@ -96,7 +103,7 @@ fn main() -> Result<()> {
 
     install_panic_terminal_restore();
     let mut guard = TerminalGuard::enter()?;
-    let result = run(&mut guard.terminal, &mut app, &source);
+    let result = run(&mut guard, &mut app, &source);
     drop(guard);
     result
 }
@@ -111,6 +118,13 @@ fn run_machine_command(
         CliCommand::Transcript { session_id, mode } => machine::transcript(
             source,
             &session_id,
+            match mode {
+                TranscriptMode::Full => ViewMode::Full,
+                TranscriptMode::Answers => ViewMode::AnswersOnly,
+            },
+        )?,
+        CliCommand::Search { mode } => machine::search(
+            source,
             match mode {
                 TranscriptMode::Full => ViewMode::Full,
                 TranscriptMode::Answers => ViewMode::AnswersOnly,
@@ -131,13 +145,9 @@ fn run_machine_command(
     Ok(())
 }
 
-fn run(
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    app: &mut App,
-    source: &CodexSource,
-) -> Result<()> {
+fn run(terminal: &mut TerminalGuard, app: &mut App, source: &CodexSource) -> Result<()> {
     loop {
-        terminal.draw(|frame| ui::draw(frame, app))?;
+        terminal.terminal.draw(|frame| ui::draw(frame, app))?;
         if !event::poll(Duration::from_millis(250))? {
             continue;
         }
@@ -169,10 +179,74 @@ fn run(
         match action {
             AppAction::None => {}
             AppAction::Quit => return Ok(()),
+            AppAction::FuzzySearch => {
+                let request = app.fuzzy_request();
+                if request.candidates.is_empty() {
+                    app.set_status("No candidates in the current scope");
+                    continue;
+                }
+                match terminal.fuzzy_select(&request) {
+                    Ok(Some(index)) => {
+                        if let Some(candidate) = request.candidates.get(index) {
+                            let action = app.apply_fuzzy_selection(candidate.target.clone());
+                            if let AppAction::LoadSession(session) = action {
+                                match store::load_transcript(&session) {
+                                    Ok(transcript) => app.open_transcript(transcript),
+                                    Err(error) => {
+                                        app.set_status(format!("Could not load session: {error:#}"))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => app.set_status(format!("Fuzzy search failed: {error:#}")),
+                }
+            }
+            AppAction::GlobalFuzzySearch => {
+                app.set_status("Building global search candidates…");
+                terminal.terminal.draw(|frame| ui::draw(frame, app))?;
+                let (candidates, warnings) =
+                    store::global_search_candidates(&app.workspaces, app.view_mode);
+                let request = app.global_fuzzy_request(&candidates);
+                if request.candidates.is_empty() {
+                    app.set_status("No transcript events in the global search scope");
+                    continue;
+                }
+                match terminal.fuzzy_select(&request) {
+                    Ok(Some(index)) => {
+                        if let Some(candidate) = request.candidates.get(index)
+                            && let AppAction::LoadSessionAt(session, event_index) =
+                                app.apply_fuzzy_selection(candidate.target.clone())
+                        {
+                            match store::load_transcript(&session) {
+                                Ok(transcript) => {
+                                    app.open_transcript_at(transcript, Some(event_index))
+                                }
+                                Err(error) => {
+                                    app.set_status(format!("Could not load session: {error:#}"))
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) if !warnings.is_empty() => app.set_status(format!(
+                        "Global search skipped {} unreadable session(s)",
+                        warnings.len()
+                    )),
+                    Ok(None) => app.status = None,
+                    Err(error) => app.set_status(format!("Global search failed: {error:#}")),
+                }
+            }
             AppAction::LoadSession(session) => match store::load_transcript(&session) {
                 Ok(transcript) => app.open_transcript(transcript),
                 Err(error) => app.set_status(format!("Could not load session: {error:#}")),
             },
+            AppAction::LoadSessionAt(session, event_index) => {
+                match store::load_transcript(&session) {
+                    Ok(transcript) => app.open_transcript_at(transcript, Some(event_index)),
+                    Err(error) => app.set_status(format!("Could not load session: {error:#}")),
+                }
+            }
             AppAction::ReloadTranscript(session) => match store::scan(source) {
                 Ok(scan) => {
                     let refreshed = scan
@@ -248,6 +322,36 @@ impl TerminalGuard {
         };
         Ok(Self { terminal })
     }
+
+    fn fuzzy_select(&mut self, request: &FuzzyRequest) -> Result<Option<usize>> {
+        restore_terminal();
+        let selection = run_fzf(request);
+        let resumed = self.resume();
+        resumed?;
+        selection
+    }
+
+    fn resume(&mut self) -> Result<()> {
+        enable_raw_mode().context("re-enable terminal raw mode")?;
+        if let Err(error) = execute!(
+            stdout(),
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            cursor::Hide
+        ) {
+            let _ = disable_raw_mode();
+            return Err(error).context("resume alternate terminal screen");
+        }
+        let area = self
+            .terminal
+            .size()
+            .context("read terminal size after fzf")?
+            .into();
+        self.terminal
+            .resize(area)
+            .context("redraw terminal after fzf")?;
+        Ok(())
+    }
 }
 
 impl Drop for TerminalGuard {
@@ -264,6 +368,66 @@ fn restore_terminal() {
         DisableMouseCapture,
         cursor::Show
     );
+}
+
+fn run_fzf(request: &FuzzyRequest) -> Result<Option<usize>> {
+    let mut child = Command::new("fzf")
+        .args([
+            "--no-multi",
+            "--layout=reverse",
+            "--border",
+            "--delimiter=\t",
+            "--with-nth=2",
+        ])
+        .args(["--prompt", &format!("{}> ", request.prompt)])
+        .args([
+            "--header",
+            &format!("{} candidates · current scope", request.candidates.len()),
+        ])
+        .args(["--query", &request.query])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("start fzf (is the fzf executable installed?)")?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        for (index, candidate) in request.candidates.iter().enumerate() {
+            let display = candidate
+                .display
+                .chars()
+                .map(|character| match character {
+                    '\t' | '\r' | '\n' => ' ',
+                    other => other,
+                })
+                .collect::<String>();
+            let search_text = candidate
+                .search_text
+                .chars()
+                .map(|character| match character {
+                    '\t' | '\r' | '\n' => ' ',
+                    other => other,
+                })
+                .collect::<String>();
+            if let Err(error) = writeln!(stdin, "{index}\t{display}\t{search_text}") {
+                if error.kind() != io::ErrorKind::BrokenPipe {
+                    return Err(error).context("send candidates to fzf");
+                }
+                break;
+            }
+        }
+    }
+
+    let output = child.wait_with_output().context("wait for fzf")?;
+    if !output.status.success() {
+        return match output.status.code() {
+            Some(1 | 130) | None => Ok(None),
+            Some(code) => anyhow::bail!("fzf exited with status {code}"),
+        };
+    }
+    let selected = String::from_utf8_lossy(&output.stdout);
+    Ok(selected
+        .split_once('\t')
+        .and_then(|(index, _)| index.trim().parse::<usize>().ok()))
 }
 
 fn install_panic_terminal_restore() {

@@ -12,8 +12,8 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use crate::model::{
-    ConversationTurn, EventKind, IndexedPrompt, SessionSummary, Transcript, TranscriptDiagnostics,
-    TranscriptEvent, TurnOutcome, Workspace,
+    ConversationTurn, EventKind, IndexedPrompt, SearchCandidate, SessionSummary, Transcript,
+    TranscriptDiagnostics, TranscriptEvent, TurnOutcome, ViewMode, Workspace,
 };
 
 #[derive(Clone, Debug)]
@@ -299,6 +299,39 @@ pub fn load_transcript(session: &SessionSummary) -> Result<Transcript> {
         diagnostics,
         malformed_lines,
     })
+}
+
+pub fn global_search_candidates(
+    workspaces: &[Workspace],
+    mode: ViewMode,
+) -> (Vec<SearchCandidate>, Vec<String>) {
+    let mut candidates = Vec::new();
+    let mut warnings = Vec::new();
+    for session in workspaces
+        .iter()
+        .flat_map(|workspace| workspace.sessions.iter())
+    {
+        let transcript = match load_transcript(session) {
+            Ok(transcript) => transcript,
+            Err(error) => {
+                warnings.push(format!("{}: {error:#}", session.path.display()));
+                continue;
+            }
+        };
+        for (event_index, event) in transcript.visible_events(mode).enumerate() {
+            candidates.push(SearchCandidate {
+                session_id: session.id.clone(),
+                session_title: session.title(),
+                workspace: session.workspace.clone(),
+                started: session.timestamp_label(),
+                event_index,
+                kind: event.kind,
+                event_title: event.title.clone(),
+                text: event.displayed_text(mode).to_owned(),
+            });
+        }
+    }
+    (candidates, warnings)
 }
 
 #[derive(Clone, Debug)]
@@ -853,20 +886,19 @@ fn assign_turn_outputs(
             .turn_id
             .as_ref()
             .and_then(|turn_id| lifecycle.turns.get(turn_id));
-        if turn.final_answers.is_empty() {
-            if let Some(info) = info {
-                if let Some(message) = &info.last_agent_message {
-                    turn.final_answers.push(TranscriptEvent {
-                        sequence: info.last_sequence,
-                        timestamp: info.last_timestamp.clone(),
-                        turn_id: turn.turn_id.clone(),
-                        kind: EventKind::Answer,
-                        title: Some("Recovered from task completion".to_owned()),
-                        text: message.clone(),
-                        clean_text: None,
-                    });
-                }
-            }
+        if turn.final_answers.is_empty()
+            && let Some(info) = info
+            && let Some(message) = &info.last_agent_message
+        {
+            turn.final_answers.push(TranscriptEvent {
+                sequence: info.last_sequence,
+                timestamp: info.last_timestamp.clone(),
+                turn_id: turn.turn_id.clone(),
+                kind: EventKind::Answer,
+                title: Some("Recovered from task completion".to_owned()),
+                text: message.clone(),
+                clean_text: None,
+            });
         }
         turn.outcome = info.map(LifecycleInfo::outcome).unwrap_or_else(|| {
             if turn.final_answers.is_empty() {
@@ -927,12 +959,12 @@ fn flatten_clean_turns(turns: &[ConversationTurn]) -> Vec<TranscriptEvent> {
             clean.push(prompt);
         }
         clean.extend(turn.final_answers.iter().cloned());
-        if turn.final_answers.is_empty() {
-            if let Some(partial) = &turn.partial_output {
-                let mut partial = partial.clone();
-                partial.title = Some("Partial assistant output".to_owned());
-                clean.push(partial);
-            }
+        if turn.final_answers.is_empty()
+            && let Some(partial) = &turn.partial_output
+        {
+            let mut partial = partial.clone();
+            partial.title = Some("Partial assistant output".to_owned());
+            clean.push(partial);
         }
         if let Some(status) = &turn.status {
             clean.push(system_event(

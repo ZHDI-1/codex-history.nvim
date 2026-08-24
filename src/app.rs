@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::model::{RenderedTranscript, SessionSummary, Transcript, ViewMode, Workspace};
+use crate::model::{
+    RenderedTranscript, SearchCandidate, SessionSummary, Transcript, ViewMode, Workspace, one_line,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Screen {
@@ -29,10 +31,38 @@ pub struct InputState {
 pub enum AppAction {
     None,
     Quit,
+    FuzzySearch,
+    GlobalFuzzySearch,
     LoadSession(SessionSummary),
+    LoadSessionAt(SessionSummary, usize),
     ReloadCatalog,
     ReloadTranscript(SessionSummary),
     Export,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FuzzyTarget {
+    Workspace(usize),
+    Session(usize),
+    TranscriptEvent(usize),
+    GlobalTranscriptEvent {
+        session_id: String,
+        event_index: usize,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FuzzyCandidate {
+    pub target: FuzzyTarget,
+    pub display: String,
+    pub search_text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FuzzyRequest {
+    pub prompt: String,
+    pub query: String,
+    pub candidates: Vec<FuzzyCandidate>,
 }
 
 #[derive(Debug)]
@@ -51,6 +81,7 @@ pub struct App {
     pub session_filter: String,
     pub search_query: String,
     pub search_match: Option<usize>,
+    pending_fuzzy_event: Option<usize>,
     pub input: Option<InputState>,
     pub help: bool,
     pub status: Option<String>,
@@ -74,6 +105,7 @@ impl App {
             session_filter: String::new(),
             search_query: String::new(),
             search_match: None,
+            pending_fuzzy_event: None,
             input: None,
             help: false,
             status: None,
@@ -149,14 +181,22 @@ impl App {
                 .unwrap_or_default();
             self.clamp_scroll();
             self.search_match = None;
+            if let Some(event_index) = self.pending_fuzzy_event.take() {
+                self.select_rendered_event(event_index);
+            }
         }
     }
 
     pub fn open_transcript(&mut self, transcript: Transcript) {
+        self.open_transcript_at(transcript, None);
+    }
+
+    pub fn open_transcript_at(&mut self, transcript: Transcript, event_index: Option<usize>) {
         self.transcript = Some(transcript);
         self.screen = Screen::Transcript;
         self.scroll = 0;
         self.search_match = None;
+        self.pending_fuzzy_event = event_index;
         self.rendered = RenderedTranscript::default();
         self.status = None;
     }
@@ -205,6 +245,8 @@ impl App {
             (_, KeyCode::Home | KeyCode::Char('g')) => self.go_home(),
             (_, KeyCode::End | KeyCode::Char('G')) => self.go_end(),
             (_, KeyCode::Char('/')) => self.begin_input(),
+            (_, KeyCode::Char('s')) => return AppAction::FuzzySearch,
+            (_, KeyCode::Char('S')) => return AppAction::GlobalFuzzySearch,
             (_, KeyCode::Char('c')) => self.clear_query(),
             (_, KeyCode::Char('v') | KeyCode::Char('f')) if self.screen == Screen::Transcript => {
                 self.view_mode.toggle();
@@ -218,10 +260,10 @@ impl App {
                 return AppAction::Export;
             }
             (_, KeyCode::Char('r')) => {
-                if self.screen == Screen::Transcript {
-                    if let Some(transcript) = &self.transcript {
-                        return AppAction::ReloadTranscript(transcript.session.clone());
-                    }
+                if self.screen == Screen::Transcript
+                    && let Some(transcript) = &self.transcript
+                {
+                    return AppAction::ReloadTranscript(transcript.session.clone());
                 }
                 return AppAction::ReloadCatalog;
             }
@@ -239,6 +281,199 @@ impl App {
 
     pub fn set_status(&mut self, status: impl Into<String>) {
         self.status = Some(status.into());
+    }
+
+    pub fn fuzzy_request(&self) -> FuzzyRequest {
+        match self.screen {
+            Screen::Workspaces => FuzzyRequest {
+                prompt: "Workspaces".to_owned(),
+                query: self.workspace_filter.clone(),
+                candidates: self
+                    .filtered_workspace_indices()
+                    .into_iter()
+                    .map(|index| {
+                        let workspace = &self.workspaces[index];
+                        let display = format!(
+                            "{}  ·  {}  ·  {} sessions",
+                            workspace.name(),
+                            workspace.path,
+                            workspace.sessions.len()
+                        );
+                        FuzzyCandidate {
+                            target: FuzzyTarget::Workspace(index),
+                            search_text: display.clone(),
+                            display,
+                        }
+                    })
+                    .collect(),
+            },
+            Screen::Sessions => FuzzyRequest {
+                prompt: "Sessions".to_owned(),
+                query: self.session_filter.clone(),
+                candidates: self
+                    .active_workspace_ref()
+                    .map(|workspace| {
+                        self.filtered_session_indices()
+                            .into_iter()
+                            .map(|index| {
+                                let session = &workspace.sessions[index];
+                                let display = format!(
+                                    "{}  ·  {}  ·  {}  ·  {}",
+                                    session.title(),
+                                    session.timestamp_label(),
+                                    session.source,
+                                    session.id
+                                );
+                                FuzzyCandidate {
+                                    target: FuzzyTarget::Session(index),
+                                    search_text: display.clone(),
+                                    display,
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
+            Screen::Transcript => FuzzyRequest {
+                prompt: match self.view_mode {
+                    ViewMode::Full => "Full transcript",
+                    ViewMode::AnswersOnly => "Clean turns",
+                }
+                .to_owned(),
+                query: self.search_query.clone(),
+                candidates: self
+                    .transcript
+                    .as_ref()
+                    .map(|transcript| {
+                        transcript
+                            .visible_events(self.view_mode)
+                            .enumerate()
+                            .map(|(index, event)| {
+                                let title = event
+                                    .title
+                                    .as_deref()
+                                    .map(|title| format!(" · {title}"))
+                                    .unwrap_or_default();
+                                let display = format!(
+                                    "{}{}  ·  {}",
+                                    event.kind.label(),
+                                    title,
+                                    one_line(event.displayed_text(self.view_mode), 160)
+                                );
+                                FuzzyCandidate {
+                                    target: FuzzyTarget::TranscriptEvent(index),
+                                    search_text: format!(
+                                        "{}{} {}",
+                                        event.kind.label(),
+                                        title,
+                                        event.displayed_text(self.view_mode)
+                                    ),
+                                    display,
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
+        }
+    }
+
+    pub fn global_fuzzy_request(&self, candidates: &[SearchCandidate]) -> FuzzyRequest {
+        let query = match self.screen {
+            Screen::Workspaces => &self.workspace_filter,
+            Screen::Sessions => &self.session_filter,
+            Screen::Transcript => &self.search_query,
+        };
+        FuzzyRequest {
+            prompt: match self.view_mode {
+                ViewMode::Full => "All sessions · full",
+                ViewMode::AnswersOnly => "All sessions · clean",
+            }
+            .to_owned(),
+            query: query.clone(),
+            candidates: candidates
+                .iter()
+                .map(|candidate| {
+                    let title = candidate
+                        .event_title
+                        .as_deref()
+                        .map(|title| format!(" · {title}"))
+                        .unwrap_or_default();
+                    FuzzyCandidate {
+                        target: FuzzyTarget::GlobalTranscriptEvent {
+                            session_id: candidate.session_id.clone(),
+                            event_index: candidate.event_index,
+                        },
+                        display: format!(
+                            "{}  ·  {}  ·  {}{}  ·  {}",
+                            candidate.workspace,
+                            candidate.session_title,
+                            candidate.kind.label(),
+                            title,
+                            one_line(&candidate.text, 160)
+                        ),
+                        search_text: format!(
+                            "{} {} {} {} {}{} {}",
+                            candidate.workspace,
+                            candidate.session_title,
+                            candidate.session_id,
+                            candidate.started,
+                            candidate.kind.label(),
+                            title,
+                            candidate.text
+                        ),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    pub fn apply_fuzzy_selection(&mut self, target: FuzzyTarget) -> AppAction {
+        match target {
+            FuzzyTarget::Workspace(index) => {
+                if self.workspaces.get(index).is_some() {
+                    self.active_workspace = Some(index);
+                    self.session_cursor = 0;
+                    self.session_filter.clear();
+                    self.screen = Screen::Sessions;
+                    self.status = None;
+                }
+                AppAction::None
+            }
+            FuzzyTarget::Session(index) => self
+                .active_workspace_ref()
+                .and_then(|workspace| workspace.sessions.get(index))
+                .cloned()
+                .map(AppAction::LoadSession)
+                .unwrap_or(AppAction::None),
+            FuzzyTarget::TranscriptEvent(event_index) => {
+                self.select_rendered_event(event_index);
+                AppAction::None
+            }
+            FuzzyTarget::GlobalTranscriptEvent {
+                session_id,
+                event_index,
+            } => {
+                let found =
+                    self.workspaces
+                        .iter()
+                        .enumerate()
+                        .find_map(|(workspace_index, workspace)| {
+                            workspace
+                                .sessions
+                                .iter()
+                                .find(|session| session.id == session_id)
+                                .cloned()
+                                .map(|session| (workspace_index, session))
+                        });
+                if let Some((workspace_index, session)) = found {
+                    self.active_workspace = Some(workspace_index);
+                    AppAction::LoadSessionAt(session, event_index)
+                } else {
+                    AppAction::None
+                }
+            }
+        }
     }
 
     fn handle_input_key(&mut self, key: KeyEvent) -> AppAction {
@@ -439,6 +674,31 @@ impl App {
         );
     }
 
+    fn select_rendered_event(&mut self, event_index: usize) {
+        let header = self
+            .rendered
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.header)
+            .nth(event_index)
+            .map(|(index, _)| index);
+        if let Some(header) = header {
+            self.scroll = header.saturating_sub(1);
+            self.clamp_scroll();
+            self.search_match = Some(header);
+            self.status = Some(format!(
+                "Selected event {} of {}",
+                event_index + 1,
+                self.rendered
+                    .lines
+                    .iter()
+                    .filter(|line| line.header)
+                    .count()
+            ));
+        }
+    }
+
     fn search(&mut self, backwards: bool) {
         if self.search_query.is_empty() || self.rendered.lines.is_empty() {
             return;
@@ -465,5 +725,90 @@ impl App {
             }
         }
         self.status = Some(format!("No match for “{}”", self.search_query));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{
+        EventKind, SessionSummary, TranscriptDiagnostics, TranscriptEvent, Workspace,
+    };
+
+    fn workspace(path: &str) -> Workspace {
+        Workspace {
+            path: path.to_owned(),
+            sessions: Vec::new(),
+            updated_at_ms: 0,
+        }
+    }
+
+    fn event(sequence: usize, kind: EventKind, text: &str) -> TranscriptEvent {
+        TranscriptEvent {
+            sequence,
+            timestamp: None,
+            turn_id: None,
+            kind,
+            title: None,
+            text: text.to_owned(),
+            clean_text: None,
+        }
+    }
+
+    #[test]
+    fn scoped_fuzzy_workspace_candidates_respect_the_active_filter() {
+        let mut app = App::new(
+            vec![workspace("/work/alpha"), workspace("/work/beta")],
+            PathBuf::new(),
+            ViewMode::AnswersOnly,
+        );
+        app.workspace_filter = "alpha".to_owned();
+
+        let request = app.fuzzy_request();
+        assert_eq!(request.query, "alpha");
+        assert_eq!(request.candidates.len(), 1);
+        assert_eq!(request.candidates[0].target, FuzzyTarget::Workspace(0));
+        assert!(request.candidates[0].search_text.contains("/work/alpha"));
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT)),
+            AppAction::GlobalFuzzySearch
+        ));
+    }
+
+    #[test]
+    fn transcript_fuzzy_candidates_follow_clean_and_full_modes() {
+        let session = SessionSummary {
+            id: "session".to_owned(),
+            path: PathBuf::from("session.jsonl"),
+            workspace: "/work/alpha".to_owned(),
+            created_at_ms: 0,
+            source: "cli".to_owned(),
+            cli_version: None,
+            agent_path: None,
+            archived: false,
+            size_bytes: 0,
+            prompts: Vec::new(),
+        };
+        let user = event(0, EventKind::User, "human prompt");
+        let tool = event(1, EventKind::ToolCall, "hidden tool input");
+        let transcript = Transcript {
+            session,
+            events: vec![user.clone(), tool],
+            clean_events: vec![user],
+            turns: Vec::new(),
+            diagnostics: TranscriptDiagnostics::default(),
+            malformed_lines: 0,
+        };
+        let mut app = App::new(Vec::new(), PathBuf::new(), ViewMode::AnswersOnly);
+        app.open_transcript(transcript);
+
+        assert_eq!(app.fuzzy_request().candidates.len(), 1);
+        app.view_mode = ViewMode::Full;
+        assert_eq!(app.fuzzy_request().candidates.len(), 2);
+        assert!(
+            app.fuzzy_request().candidates[1]
+                .search_text
+                .contains("hidden tool input")
+        );
     }
 }

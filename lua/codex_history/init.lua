@@ -7,6 +7,7 @@ local defaults = {
   active_only = false,
   open_cmd = "tabnew",
   mappings = true,
+  fzf_lua_opts = {},
 }
 
 local config = vim.deepcopy(defaults)
@@ -370,8 +371,9 @@ local function render_transcript(state)
     { line = 4, group = "CodexHistoryMeta" },
     { line = 5, group = "CodexHistoryMeta" },
   }
+  local items = {}
 
-  for _, event in ipairs(data.events or {}) do
+  for event_index, event in ipairs(data.events or {}) do
     table.insert(
       lines,
       "────────────────────────────────────────────────────────────────────────"
@@ -386,6 +388,7 @@ local function render_transcript(state)
       header = header .. "  ·  " .. event_title
     end
     table.insert(lines, header)
+    items[#lines] = { kind = "event", event_index = event_index }
     table.insert(highlights, {
       line = #lines,
       group = transcript_highlights[event.kind] or "CodexHistoryMeta",
@@ -408,9 +411,17 @@ local function render_transcript(state)
     table.insert(lines, string.format("%d malformed record(s) were skipped.", data.malformed_lines))
     table.insert(highlights, { line = #lines, group = "DiagnosticWarn" })
   end
-  replace_buffer(state, lines, {}, highlights)
+  replace_buffer(state, lines, items, highlights)
   set_view_filetype(state, "markdown")
-  pcall(vim.api.nvim_win_set_cursor, 0, { 1, 0 })
+  if state.pending_event_index then
+    local event_index = state.pending_event_index
+    state.pending_event_index = nil
+    move_cursor_to_item(state, function(item)
+      return item.kind == "event" and item.event_index == event_index
+    end)
+  else
+    pcall(vim.api.nvim_win_set_cursor, 0, { 1, 0 })
+  end
 end
 
 local function load_catalog(state, preserve_view)
@@ -444,9 +455,7 @@ local function load_transcript(state)
   )
 end
 
-local function activate(state)
-  local cursor = vim.api.nvim_win_get_cursor(0)[1]
-  local item = state.line_items[cursor]
+local function open_item(state, item)
   if not item then
     return
   end
@@ -459,6 +468,11 @@ local function activate(state)
     state.mode = state.mode or "answers"
     load_transcript(state)
   end
+end
+
+local function activate(state)
+  local cursor = vim.api.nvim_win_get_cursor(0)[1]
+  open_item(state, state.line_items[cursor])
 end
 
 local function go_back(state)
@@ -508,6 +522,203 @@ local function export_current(state, directory)
   end, { detached = true })
 end
 
+local function picker_text(value, max_chars)
+  local text = vim.trim(tostring(value or ""):gsub("%s+", " "))
+  if max_chars and vim.fn.strchars(text) > max_chars then
+    return vim.fn.strcharpart(text, 0, math.max(0, max_chars - 1)) .. "…"
+  end
+  return text
+end
+
+local function picker_add(picker, display, search_text, target)
+  local id = tostring(#picker.choices + 1)
+  local choice = {
+    id = id,
+    display = picker_text(display),
+    target = target,
+  }
+  picker.choices[#picker.choices + 1] = choice
+  picker.by_id[id] = choice
+  picker.entries[#picker.entries + 1] = table.concat({
+    id,
+    choice.display,
+    picker_text(search_text),
+  }, "\t")
+end
+
+local function scoped_picker(state)
+  local picker = {
+    prompt = "Codex History",
+    entries = {},
+    choices = {},
+    by_id = {},
+  }
+  if state.view == "workspaces" then
+    picker.prompt = "Codex workspaces"
+    for _, workspace in ipairs((state.catalog and state.catalog.workspaces) or {}) do
+      local display = string.format(
+        "%s · %s · %d sessions",
+        workspace.name,
+        workspace.path,
+        #(workspace.sessions or {})
+      )
+      picker_add(picker, display, display, { kind = "workspace", path = workspace.path })
+    end
+  elseif state.view == "sessions" then
+    picker.prompt = "Codex sessions"
+    local workspace = find_workspace(state)
+    for _, session in ipairs((workspace and workspace.sessions) or {}) do
+      local display = string.format(
+        "%s · %s · %s · %s",
+        session.title,
+        session.started or "unknown",
+        session.source or "codex",
+        session.id
+      )
+      picker_add(picker, display, display, { kind = "session", id = session.id })
+    end
+  elseif state.view == "transcript" then
+    picker.prompt = state.mode == "full" and "Codex full transcript" or "Codex clean turns"
+    for event_index, event in ipairs((state.transcript and state.transcript.events) or {}) do
+      local event_title = json_string(event.title)
+      local display = string.format(
+        "%s%s · %s",
+        event.label or string.upper(event.kind or "event"),
+        event_title and (" · " .. event_title) or "",
+        picker_text(event.text, 160)
+      )
+      picker_add(
+        picker,
+        display,
+        table.concat({ event.label or "", event_title or "", event.text or "" }, " "),
+        { kind = "event", event_index = event_index }
+      )
+    end
+  end
+  return picker
+end
+
+local function global_picker(data)
+  local picker = {
+    prompt = data.mode == "full" and "All Codex sessions · full" or "All Codex sessions · clean",
+    entries = {},
+    choices = {},
+    by_id = {},
+  }
+  for _, candidate in ipairs(data.candidates or {}) do
+    local event_title = json_string(candidate.title)
+    local display = string.format(
+      "%s · %s · %s%s · %s",
+      candidate.workspace,
+      candidate.session_title,
+      candidate.label or string.upper(candidate.kind or "event"),
+      event_title and (" · " .. event_title) or "",
+      picker_text(candidate.text, 160)
+    )
+    picker_add(
+      picker,
+      display,
+      table.concat({
+        candidate.workspace or "",
+        candidate.session_title or "",
+        candidate.session_id or "",
+        candidate.started or "",
+        candidate.label or "",
+        event_title or "",
+        candidate.text or "",
+      }, " "),
+      {
+        kind = "global_event",
+        session_id = candidate.session_id,
+        workspace = candidate.workspace,
+        event_index = (candidate.event_index or 0) + 1,
+      }
+    )
+  end
+  return picker
+end
+
+local function apply_picker_target(state, target)
+  if target.kind == "event" then
+    move_cursor_to_item(state, function(item)
+      return item.kind == "event" and item.event_index == target.event_index
+    end)
+  elseif target.kind == "global_event" then
+    state.workspace_path = target.workspace
+    state.session_id = target.session_id
+    state.pending_event_index = target.event_index
+    state.mode = state.mode or "answers"
+    load_transcript(state)
+  else
+    open_item(state, target)
+  end
+end
+
+local function run_fuzzy_picker(state, picker)
+  if #picker.choices == 0 then
+    notify("No candidates in the current search scope", vim.log.levels.WARN)
+    return
+  end
+
+  local ok, fzf_lua = pcall(require, "fzf-lua")
+  if ok and type(fzf_lua.fzf_exec) == "function" then
+    local opts = vim.tbl_deep_extend("force", {
+      prompt = picker.prompt .. "> ",
+      previewer = false,
+      fzf_opts = {
+        ["--no-multi"] = true,
+        ["--delimiter"] = "[\t]",
+        ["--with-nth"] = "2",
+      },
+      winopts = { title = " " .. picker.prompt .. " " },
+    }, config.fzf_lua_opts or {})
+    opts.fn_selected = function(selected)
+      local id = selected and selected[1] and selected[1]:match("^([^\t]+)")
+      local choice = id and picker.by_id[id]
+      if choice then
+        vim.schedule(function()
+          apply_picker_target(state, choice.target)
+        end)
+      end
+    end
+    fzf_lua.fzf_exec(picker.entries, opts)
+    return
+  end
+
+  vim.ui.select(picker.choices, {
+    prompt = picker.prompt,
+    format_item = function(choice)
+      return choice.display
+    end,
+  }, function(choice)
+    if choice then
+      apply_picker_target(state, choice.target)
+    end
+  end)
+end
+
+local function fuzzy_search(state, global)
+  if not global then
+    run_fuzzy_picker(state, scoped_picker(state))
+    return
+  end
+  notify("Building global Codex history search…")
+  request_json(
+    state,
+    command_args({ "search", "--mode", state.mode or "answers" }),
+    function(data)
+      if #(data.warnings or {}) > 0 then
+        notify(
+          string.format("Global search skipped %d unreadable session(s)", #data.warnings),
+          vim.log.levels.WARN
+        )
+      end
+      run_fuzzy_picker(state, global_picker(data))
+    end,
+    { detached = true }
+  )
+end
+
 local function show_help()
   local lines = {
     "Codex History",
@@ -518,11 +729,14 @@ local function show_help()
     "<leader>cr        Refresh current view",
     "<leader>ct        Toggle full / clean transcript",
     "<leader>ce        Export human turns",
+    "<leader>cs        Fzf search current scope",
+    "<leader>cS        Fzf search all sessions",
     "/, n, N           Native Neovim search / next / previous",
     "?                 This help",
     "",
     "Commands: :CodexHistoryFull, :CodexHistoryAnswers,",
     "          :CodexHistoryToggle, :CodexHistoryExport",
+    "          :CodexHistorySearch, :CodexHistorySearchAll",
     "",
     "Press q to close",
   }
@@ -588,6 +802,12 @@ local function install_mappings(state)
   vim.keymap.set("n", "<leader>ce", function()
     export_current(state)
   end, opts("export answers"))
+  vim.keymap.set("n", "<leader>cs", function()
+    fuzzy_search(state, false)
+  end, opts("fuzzy search current scope"))
+  vim.keymap.set("n", "<leader>cS", function()
+    fuzzy_search(state, true)
+  end, opts("fuzzy search all sessions"))
   vim.keymap.set("n", "?", show_help, opts("help"))
 end
 
@@ -680,6 +900,24 @@ function M.export(directory)
   end
 end
 
+function M.search()
+  local state = state_for_current_buffer()
+  if state then
+    fuzzy_search(state, false)
+  else
+    notify("Not in a Codex History buffer", vim.log.levels.WARN)
+  end
+end
+
+function M.search_all()
+  local state = state_for_current_buffer()
+  if state then
+    fuzzy_search(state, true)
+  else
+    notify("Not in a Codex History buffer", vim.log.levels.WARN)
+  end
+end
+
 function M._register_commands()
   if commands_registered then
     return
@@ -718,6 +956,16 @@ function M._register_commands()
     complete = "dir",
     desc = "Export reconstructed human turns to Markdown",
   })
+  vim.api.nvim_create_user_command(
+    "CodexHistorySearch",
+    M.search,
+    { desc = "Fuzzy search the current Codex History scope" }
+  )
+  vim.api.nvim_create_user_command(
+    "CodexHistorySearchAll",
+    M.search_all,
+    { desc = "Fuzzy search all Codex History sessions" }
+  )
 end
 
 function M.setup(opts)

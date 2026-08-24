@@ -21,6 +21,31 @@ pub fn transcript(source: &CodexSource, session_id: &str, mode: ViewMode) -> Res
     Ok(transcript_value(&transcript, mode))
 }
 
+pub fn search(source: &CodexSource, mode: ViewMode) -> Result<Value> {
+    let scan = store::scan(source)?;
+    let (candidates, mut warnings) = store::global_search_candidates(&scan.workspaces, mode);
+    warnings.extend(scan.warnings);
+    Ok(json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "mode": match mode {
+            ViewMode::Full => "full",
+            ViewMode::AnswersOnly => "answers",
+        },
+        "warnings": warnings,
+        "candidates": candidates.iter().map(|candidate| json!({
+            "session_id": candidate.session_id,
+            "session_title": candidate.session_title,
+            "workspace": candidate.workspace,
+            "started": candidate.started,
+            "event_index": candidate.event_index,
+            "kind": event_kind(candidate.kind),
+            "label": candidate.kind.label(),
+            "title": candidate.event_title,
+            "text": candidate.text,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
 pub fn resolve_session(source: &CodexSource, session_id: &str) -> Result<SessionSummary> {
     let scan = store::scan(source)?;
     find_session(&scan.workspaces, session_id)
