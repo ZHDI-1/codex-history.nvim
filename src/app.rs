@@ -2,12 +2,17 @@ use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::model::{
-    RenderedTranscript, SearchCandidate, SessionSummary, Transcript, ViewMode, Workspace, one_line,
+use crate::{
+    backend::{BackendDescriptor, CODEX_BACKEND},
+    model::{
+        RenderedTranscript, SearchCandidate, SessionSummary, Transcript, ViewMode, Workspace,
+        one_line,
+    },
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Screen {
+    Backends,
     Workspaces,
     Sessions,
     Transcript,
@@ -31,6 +36,8 @@ pub struct InputState {
 pub enum AppAction {
     None,
     Quit,
+    SelectBackend(String),
+    DeselectBackend,
     FuzzySearch,
     GlobalFuzzySearch,
     LoadSession(SessionSummary),
@@ -42,6 +49,7 @@ pub enum AppAction {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FuzzyTarget {
+    Backend(usize),
     Workspace(usize),
     Session(usize),
     TranscriptEvent(usize),
@@ -67,6 +75,10 @@ pub struct FuzzyRequest {
 
 #[derive(Debug)]
 pub struct App {
+    pub backends: Vec<BackendDescriptor>,
+    pub backend: Option<BackendDescriptor>,
+    pub backend_picker: bool,
+    pub backend_cursor: usize,
     pub workspaces: Vec<Workspace>,
     pub screen: Screen,
     pub workspace_cursor: usize,
@@ -89,10 +101,61 @@ pub struct App {
 }
 
 impl App {
+    /// Compatibility constructor for callers that already supplied a Codex catalog.
     pub fn new(workspaces: Vec<Workspace>, export_dir: PathBuf, view_mode: ViewMode) -> Self {
-        Self {
+        Self::new_selected(CODEX_BACKEND, workspaces, export_dir, view_mode, false)
+    }
+
+    pub fn new_picker(
+        backends: &[BackendDescriptor],
+        export_dir: PathBuf,
+        view_mode: ViewMode,
+    ) -> Self {
+        Self::base(
+            backends.to_vec(),
+            None,
+            true,
+            Vec::new(),
+            Screen::Backends,
+            export_dir,
+            view_mode,
+        )
+    }
+
+    pub fn new_selected(
+        backend: BackendDescriptor,
+        workspaces: Vec<Workspace>,
+        export_dir: PathBuf,
+        view_mode: ViewMode,
+        backend_picker: bool,
+    ) -> Self {
+        Self::base(
+            vec![backend],
+            Some(backend),
+            backend_picker,
             workspaces,
-            screen: Screen::Workspaces,
+            Screen::Workspaces,
+            export_dir,
+            view_mode,
+        )
+    }
+
+    fn base(
+        backends: Vec<BackendDescriptor>,
+        backend: Option<BackendDescriptor>,
+        backend_picker: bool,
+        workspaces: Vec<Workspace>,
+        screen: Screen,
+        export_dir: PathBuf,
+        view_mode: ViewMode,
+    ) -> Self {
+        Self {
+            backends,
+            backend,
+            backend_picker,
+            backend_cursor: 0,
+            workspaces,
+            screen,
             workspace_cursor: 0,
             session_cursor: 0,
             active_workspace: None,
@@ -111,6 +174,24 @@ impl App {
             status: None,
             export_dir,
         }
+    }
+
+    pub fn select_backend(
+        &mut self,
+        descriptor: BackendDescriptor,
+        workspaces: Vec<Workspace>,
+    ) {
+        self.backend = Some(descriptor);
+        self.workspaces = workspaces;
+        self.screen = Screen::Workspaces;
+        self.workspace_cursor = 0;
+        self.session_cursor = 0;
+        self.active_workspace = None;
+        self.transcript = None;
+        self.workspace_filter.clear();
+        self.session_filter.clear();
+        self.search_query.clear();
+        self.status = None;
     }
 
     pub fn filtered_workspace_indices(&self) -> Vec<usize> {
@@ -231,7 +312,7 @@ impl App {
             (_, KeyCode::Char('q')) => return AppAction::Quit,
             (_, KeyCode::Char('?')) => self.help = true,
             (_, KeyCode::Esc | KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h')) => {
-                self.go_back()
+                return self.go_back();
             }
             (_, KeyCode::Enter | KeyCode::Right | KeyCode::Char('l')) => {
                 return self.open_selected();
@@ -244,8 +325,11 @@ impl App {
             }
             (_, KeyCode::Home | KeyCode::Char('g')) => self.go_home(),
             (_, KeyCode::End | KeyCode::Char('G')) => self.go_end(),
-            (_, KeyCode::Char('/')) => self.begin_input(),
+            (_, KeyCode::Char('/')) if self.screen != Screen::Backends => self.begin_input(),
             (_, KeyCode::Char('s')) => return AppAction::FuzzySearch,
+            (_, KeyCode::Char('S')) if self.screen == Screen::Backends => {
+                return AppAction::FuzzySearch;
+            }
             (_, KeyCode::Char('S')) => return AppAction::GlobalFuzzySearch,
             (_, KeyCode::Char('c')) => self.clear_query(),
             (_, KeyCode::Char('v') | KeyCode::Char('f')) if self.screen == Screen::Transcript => {
@@ -259,7 +343,7 @@ impl App {
             (_, KeyCode::Char('e')) if self.screen == Screen::Transcript => {
                 return AppAction::Export;
             }
-            (_, KeyCode::Char('r')) => {
+            (_, KeyCode::Char('r')) if self.screen != Screen::Backends => {
                 if self.screen == Screen::Transcript
                     && let Some(transcript) = &self.transcript
                 {
@@ -285,6 +369,23 @@ impl App {
 
     pub fn fuzzy_request(&self) -> FuzzyRequest {
         match self.screen {
+            Screen::Backends => FuzzyRequest {
+                prompt: "Backends".to_owned(),
+                query: String::new(),
+                candidates: self
+                    .backends
+                    .iter()
+                    .enumerate()
+                    .map(|(index, backend)| {
+                        let display = format!("{}  ·  {}", backend.label, backend.description);
+                        FuzzyCandidate {
+                            target: FuzzyTarget::Backend(index),
+                            search_text: format!("{} {} {}", backend.id, backend.label, backend.description),
+                            display,
+                        }
+                    })
+                    .collect(),
+            },
             Screen::Workspaces => FuzzyRequest {
                 prompt: "Workspaces".to_owned(),
                 query: self.workspace_filter.clone(),
@@ -380,6 +481,7 @@ impl App {
 
     pub fn global_fuzzy_request(&self, candidates: &[SearchCandidate]) -> FuzzyRequest {
         let query = match self.screen {
+            Screen::Backends => "",
             Screen::Workspaces => &self.workspace_filter,
             Screen::Sessions => &self.session_filter,
             Screen::Transcript => &self.search_query,
@@ -390,7 +492,7 @@ impl App {
                 ViewMode::AnswersOnly => "All sessions · clean",
             }
             .to_owned(),
-            query: query.clone(),
+            query: query.to_owned(),
             candidates: candidates
                 .iter()
                 .map(|candidate| {
@@ -430,6 +532,11 @@ impl App {
 
     pub fn apply_fuzzy_selection(&mut self, target: FuzzyTarget) -> AppAction {
         match target {
+            FuzzyTarget::Backend(index) => self
+                .backends
+                .get(index)
+                .map(|backend| AppAction::SelectBackend(backend.id.to_owned()))
+                .unwrap_or(AppAction::None),
             FuzzyTarget::Workspace(index) => {
                 if self.workspaces.get(index).is_some() {
                     self.active_workspace = Some(index);
@@ -514,6 +621,7 @@ impl App {
 
     fn begin_input(&mut self) {
         let purpose = match self.screen {
+            Screen::Backends => return,
             Screen::Workspaces => InputPurpose::WorkspaceFilter,
             Screen::Sessions => InputPurpose::SessionFilter,
             Screen::Transcript => InputPurpose::TranscriptSearch,
@@ -551,6 +659,7 @@ impl App {
 
     fn clear_query(&mut self) {
         match self.screen {
+            Screen::Backends => {}
             Screen::Workspaces => self.workspace_filter.clear(),
             Screen::Sessions => self.session_filter.clear(),
             Screen::Transcript => {
@@ -563,6 +672,11 @@ impl App {
 
     fn open_selected(&mut self) -> AppAction {
         match self.screen {
+            Screen::Backends => self
+                .backends
+                .get(self.backend_cursor)
+                .map(|backend| AppAction::SelectBackend(backend.id.to_owned()))
+                .unwrap_or(AppAction::None),
             Screen::Workspaces => {
                 let indices = self.filtered_workspace_indices();
                 if let Some(index) = indices.get(self.workspace_cursor).copied() {
@@ -582,25 +696,36 @@ impl App {
         }
     }
 
-    fn go_back(&mut self) {
+    fn go_back(&mut self) -> AppAction {
         self.status = None;
         match self.screen {
-            Screen::Workspaces => {}
+            Screen::Backends => AppAction::None,
+            Screen::Workspaces if self.backend_picker => {
+                self.backend = None;
+                self.workspaces.clear();
+                self.active_workspace = None;
+                self.screen = Screen::Backends;
+                AppAction::DeselectBackend
+            }
+            Screen::Workspaces => AppAction::None,
             Screen::Sessions => {
                 self.screen = Screen::Workspaces;
                 self.active_workspace = None;
+                AppAction::None
             }
             Screen::Transcript => {
                 self.screen = Screen::Sessions;
                 self.transcript = None;
                 self.rendered = RenderedTranscript::default();
                 self.scroll = 0;
+                AppAction::None
             }
         }
     }
 
     fn move_up(&mut self, amount: usize) {
         match self.screen {
+            Screen::Backends => self.backend_cursor = self.backend_cursor.saturating_sub(amount),
             Screen::Workspaces => {
                 self.workspace_cursor = self.workspace_cursor.saturating_sub(amount)
             }
@@ -614,6 +739,10 @@ impl App {
 
     fn move_down(&mut self, amount: usize) {
         match self.screen {
+            Screen::Backends => {
+                let maximum = self.backends.len().saturating_sub(1);
+                self.backend_cursor = self.backend_cursor.saturating_add(amount).min(maximum);
+            }
             Screen::Workspaces => {
                 let maximum = self.filtered_workspace_indices().len().saturating_sub(1);
                 self.workspace_cursor = self.workspace_cursor.saturating_add(amount).min(maximum);
@@ -632,6 +761,7 @@ impl App {
 
     fn go_home(&mut self) {
         match self.screen {
+            Screen::Backends => self.backend_cursor = 0,
             Screen::Workspaces => self.workspace_cursor = 0,
             Screen::Sessions => self.session_cursor = 0,
             Screen::Transcript => self.scroll = 0,
@@ -640,6 +770,7 @@ impl App {
 
     fn go_end(&mut self) {
         match self.screen {
+            Screen::Backends => self.backend_cursor = self.backends.len().saturating_sub(1),
             Screen::Workspaces => {
                 self.workspace_cursor = self.filtered_workspace_indices().len().saturating_sub(1)
             }
@@ -657,6 +788,7 @@ impl App {
     }
 
     fn clamp_list_cursor(&mut self) {
+        self.backend_cursor = self.backend_cursor.min(self.backends.len().saturating_sub(1));
         self.workspace_cursor = self
             .workspace_cursor
             .min(self.filtered_workspace_indices().len().saturating_sub(1));

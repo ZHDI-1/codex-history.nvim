@@ -1,38 +1,56 @@
 use anyhow::{Context, Result};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::{
+    backend::{BackendDescriptor, HistoryBackend},
     model::{EventKind, SessionSummary, Transcript, ViewMode, Workspace},
-    store::{self, CodexSource, ScanResult},
+    store::{self, ScanResult},
 };
 
 pub const PROTOCOL_VERSION: u8 = 1;
 
-pub fn catalog(source: &CodexSource) -> Result<Value> {
-    let scan = store::scan(source)?;
-    Ok(catalog_value(source, &scan))
+pub fn backends(descriptors: &[BackendDescriptor]) -> Value {
+    json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "backends": descriptors.iter().map(|descriptor| json!({
+            "id": descriptor.id,
+            "label": descriptor.label,
+            "description": descriptor.description,
+        })).collect::<Vec<_>>(),
+    })
 }
 
-pub fn transcript(source: &CodexSource, session_id: &str, mode: ViewMode) -> Result<Value> {
-    let scan = store::scan(source)?;
+pub fn catalog(backend: &dyn HistoryBackend) -> Result<Value> {
+    let scan = backend.scan()?;
+    Ok(catalog_value(backend, &scan))
+}
+
+pub fn transcript(
+    backend: &dyn HistoryBackend,
+    session_id: &str,
+    mode: ViewMode,
+) -> Result<Value> {
+    let scan = backend.scan()?;
     let session = find_session(&scan.workspaces, session_id)
         .with_context(|| format!("session not found: {session_id}"))?;
-    let transcript = store::load_transcript(session)?;
+    let transcript = backend.load_transcript(session)?;
     Ok(transcript_value(&transcript, mode))
 }
 
-pub fn search(source: &CodexSource, mode: ViewMode) -> Result<Value> {
-    let scan = store::scan(source)?;
-    let (candidates, mut warnings) = store::global_search_candidates(&scan.workspaces, mode);
+pub fn search(backend: &dyn HistoryBackend, mode: ViewMode) -> Result<Value> {
+    let scan = backend.scan()?;
+    let metadata = backend.metadata();
+    let (candidates, mut warnings) =
+        store::global_search_candidates(backend, &scan.workspaces, mode);
     warnings.extend(scan.warnings);
     Ok(json!({
         "protocol_version": PROTOCOL_VERSION,
-        "mode": match mode {
-            ViewMode::Full => "full",
-            ViewMode::AnswersOnly => "answers",
-        },
+        "backend": metadata.descriptor.id,
+        "backend_label": metadata.descriptor.label,
+        "mode": mode_name(mode),
         "warnings": warnings,
         "candidates": candidates.iter().map(|candidate| json!({
+            "backend": candidate.backend,
             "session_id": candidate.session_id,
             "session_title": candidate.session_title,
             "workspace": candidate.workspace,
@@ -46,20 +64,36 @@ pub fn search(source: &CodexSource, mode: ViewMode) -> Result<Value> {
     }))
 }
 
-pub fn resolve_session(source: &CodexSource, session_id: &str) -> Result<SessionSummary> {
-    let scan = store::scan(source)?;
+pub fn resolve_session(
+    backend: &dyn HistoryBackend,
+    session_id: &str,
+) -> Result<SessionSummary> {
+    let scan = backend.scan()?;
     find_session(&scan.workspaces, session_id)
         .cloned()
         .with_context(|| format!("session not found: {session_id}"))
 }
 
-pub fn catalog_value(source: &CodexSource, scan: &ScanResult) -> Value {
-    json!({
-        "protocol_version": PROTOCOL_VERSION,
-        "codex_home": source.home,
-        "warnings": scan.warnings,
-        "workspaces": scan.workspaces.iter().map(workspace_value).collect::<Vec<_>>(),
-    })
+pub fn catalog_value(backend: &dyn HistoryBackend, scan: &ScanResult) -> Value {
+    let metadata = backend.metadata();
+    let mut object = Map::new();
+    object.insert("protocol_version".to_owned(), json!(PROTOCOL_VERSION));
+    object.insert("backend".to_owned(), json!(metadata.descriptor.id));
+    object.insert(
+        "backend_label".to_owned(),
+        json!(metadata.descriptor.label),
+    );
+    object.insert("backend_root".to_owned(), json!(metadata.root));
+    object.insert("backend_root_label".to_owned(), json!(metadata.root_label));
+    for (key, path) in metadata.path_fields {
+        object.insert(key.to_owned(), json!(path));
+    }
+    object.insert("warnings".to_owned(), json!(scan.warnings));
+    object.insert(
+        "workspaces".to_owned(),
+        Value::Array(scan.workspaces.iter().map(workspace_value).collect()),
+    );
+    Value::Object(object)
 }
 
 pub fn transcript_value(transcript: &Transcript, mode: ViewMode) -> Value {
@@ -77,10 +111,9 @@ pub fn transcript_value(transcript: &Transcript, mode: ViewMode) -> Value {
         .collect::<Vec<_>>();
     json!({
         "protocol_version": PROTOCOL_VERSION,
-        "mode": match mode {
-            ViewMode::Full => "full",
-            ViewMode::AnswersOnly => "answers",
-        },
+        "backend": transcript.session.backend,
+        "backend_label": transcript.session.backend_label,
+        "mode": mode_name(mode),
         "session": session_value(&transcript.session),
         "malformed_lines": transcript.malformed_lines,
         "answer_count": transcript.answer_count(),
@@ -93,6 +126,7 @@ pub fn transcript_value(transcript: &Transcript, mode: ViewMode) -> Value {
             "aborted_turns": transcript.diagnostics.aborted_turns,
             "rolled_back_turns": transcript.diagnostics.rolled_back_turns,
             "compacted_windows": transcript.diagnostics.compacted_windows,
+            "corrupt_ancestry": transcript.diagnostics.corrupt_ancestry,
         },
         "events": events,
     })
@@ -116,8 +150,12 @@ fn session_value(session: &SessionSummary) -> Value {
         "workspace": session.workspace,
         "started": session.timestamp_label(),
         "created_at_ms": session.created_at_ms,
+        "backend": session.backend,
+        "backend_label": session.backend_label,
+        "name": session.name,
         "source": session.source,
         "cli_version": session.cli_version,
+        "schema_version": session.schema_version,
         "agent_path": session.agent_path,
         "archived": session.archived,
         "size_bytes": session.size_bytes,
@@ -132,10 +170,18 @@ fn find_session<'a>(workspaces: &'a [Workspace], session_id: &str) -> Option<&'a
         .find(|session| session.id == session_id)
 }
 
+fn mode_name(mode: ViewMode) -> &'static str {
+    match mode {
+        ViewMode::Full => "full",
+        ViewMode::AnswersOnly => "answers",
+    }
+}
+
 fn event_kind(kind: EventKind) -> &'static str {
     match kind {
         EventKind::User => "user",
         EventKind::Developer => "developer",
+        EventKind::Custom => "custom",
         EventKind::Answer => "answer",
         EventKind::Commentary => "commentary",
         EventKind::Reasoning => "reasoning",

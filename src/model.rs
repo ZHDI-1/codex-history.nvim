@@ -14,8 +14,14 @@ pub struct SessionSummary {
     pub path: PathBuf,
     pub workspace: String,
     pub created_at_ms: i64,
+    pub backend: String,
+    pub backend_label: String,
+    pub name: Option<String>,
     pub source: String,
+    /// Codex CLI version. Retained for JSON v1 compatibility.
     pub cli_version: Option<String>,
+    /// Backend storage schema version (for example, the Pi session version).
+    pub schema_version: Option<u64>,
     pub agent_path: Option<String>,
     pub archived: bool,
     pub size_bytes: u64,
@@ -24,10 +30,14 @@ pub struct SessionSummary {
 
 impl SessionSummary {
     pub fn title(&self) -> String {
-        self.prompts
+        self.name
+            .as_deref()
+            .map(|name| one_line(name, 84))
+            .filter(|title| !title.is_empty())
+            .or_else(|| self.prompts
             .first()
             .map(|prompt| one_line(&prompt.text, 84))
-            .filter(|title| !title.is_empty())
+            .filter(|title| !title.is_empty()))
             .or_else(|| {
                 self.agent_path
                     .as_deref()
@@ -94,6 +104,7 @@ impl Workspace {
 pub enum EventKind {
     User,
     Developer,
+    Custom,
     Answer,
     Commentary,
     Reasoning,
@@ -107,6 +118,7 @@ impl EventKind {
         match self {
             Self::User => "USER",
             Self::Developer => "DEVELOPER",
+            Self::Custom => "CUSTOM CONTEXT",
             Self::Answer => "FINAL ANSWER",
             Self::Commentary => "ASSISTANT · PROGRESS",
             Self::Reasoning => "REASONING",
@@ -138,6 +150,8 @@ impl TranscriptEvent {
 pub enum TurnOutcome {
     Completed,
     Aborted,
+    Error,
+    Truncated,
     RolledBack,
     InProgress,
     #[default]
@@ -149,6 +163,8 @@ impl TurnOutcome {
         match self {
             Self::Completed => "completed",
             Self::Aborted => "aborted",
+            Self::Error => "error",
+            Self::Truncated => "truncated",
             Self::RolledBack => "rolled_back",
             Self::InProgress => "in_progress",
             Self::Unknown => "unknown",
@@ -176,10 +192,12 @@ pub struct TranscriptDiagnostics {
     pub aborted_turns: usize,
     pub rolled_back_turns: usize,
     pub compacted_windows: usize,
+    pub corrupt_ancestry: usize,
 }
 
 #[derive(Clone, Debug)]
 pub struct SearchCandidate {
+    pub backend: String,
     pub session_id: String,
     pub session_title: String,
     pub workspace: String,

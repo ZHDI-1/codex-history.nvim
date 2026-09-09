@@ -22,7 +22,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let area = frame.area();
     if area.width < 34 || area.height < 9 {
         frame.render_widget(
-            Paragraph::new("Codex History needs a terminal at least 34×9.")
+            Paragraph::new("Session History needs a terminal at least 34×9.")
                 .alignment(Alignment::Center)
                 .wrap(Wrap { trim: true }),
             area,
@@ -41,6 +41,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
 
     draw_header(frame, app, chunks[0]);
     match app.screen {
+        Screen::Backends => draw_backends(frame, app, chunks[1]),
         Screen::Workspaces => draw_workspaces(frame, app, chunks[1]),
         Screen::Sessions => draw_sessions(frame, app, chunks[1]),
         Screen::Transcript => draw_transcript(frame, app, chunks[1]),
@@ -53,13 +54,21 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
 }
 
 fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let brand = app
+        .backend
+        .map(|backend| format!(" {} HISTORY ", backend.label.to_uppercase()))
+        .unwrap_or_else(|| " SESSION HISTORY ".to_owned());
     let mut spans = vec![Span::styled(
-        " CODEX HISTORY ",
+        brand,
         Style::default().fg(Color::Black).bg(ACCENT).bold(),
     )];
     spans.push(Span::raw("  "));
     spans.push(Span::styled(
-        "Workspaces",
+        if app.screen == Screen::Backends {
+            "Backends"
+        } else {
+            "Workspaces"
+        },
         Style::default().fg(Color::White),
     ));
     if let Some(workspace) = app.active_workspace_ref() {
