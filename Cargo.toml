@@ -2,7 +2,7 @@
 name = "codex-history"
 version = "0.1.0"
 edition = "2024"
-description = "A resilient terminal browser and Markdown exporter for local Codex sessions"
+description = "A terminal and Neovim browser for local Codex and Pi session history"
 license = "MIT"
 repository = "https://github.com/ZHDI-1/codex-history.nvim"
 homepage = "https://github.com/ZHDI-1/codex-history.nvim"
@@ -15,10 +15,9 @@ crossterm = "0.29"
 dirs = "6.0"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 serde_json = "1.0"
+terminal-colorsaurus = "1.0.3"
 textwrap = { version = "0.16", features = ["unicode-width"] }
 walkdir = "2.5"
-
-[dev-dependencies]
 tempfile = "3.23"
 
 [profile.release]

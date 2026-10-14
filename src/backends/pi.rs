@@ -14,7 +14,7 @@ use walkdir::WalkDir;
 use crate::{
     backend::{BackendMetadata, HistoryBackend, PI_BACKEND},
     model::{
-        ConversationTurn, EventKind, IndexedPrompt, SessionSummary, Transcript,
+        ConversationTurn, EventKind, IndexedPrompt, ReplyKind, SessionSummary, Transcript,
         TranscriptDiagnostics, TranscriptEvent, TurnOutcome,
     },
     store::{self, ScanResult},
@@ -109,7 +109,10 @@ pub fn scan(source: &PiSource) -> Result<ScanResult> {
                 }
             };
             if !entry.file_type().is_file()
-                || entry.path().extension().and_then(|extension| extension.to_str())
+                || entry
+                    .path()
+                    .extension()
+                    .and_then(|extension| extension.to_str())
                     != Some("jsonl")
             {
                 continue;
@@ -146,13 +149,7 @@ fn read_summary(path: &Path) -> Result<SessionSummary> {
         if message.get("role").and_then(Value::as_str) != Some("user") {
             continue;
         }
-        let text = message
-            .get("content")
-            .map(content_text)
-            .unwrap_or_default();
-        if text.trim().is_empty() {
-            continue;
-        }
+        let text = prompt_text(message);
         prompts.push(IndexedPrompt {
             timestamp_secs: message_timestamp_ms(message)
                 .map(|timestamp| timestamp.div_euclid(1_000)),
@@ -163,6 +160,8 @@ fn read_summary(path: &Path) -> Result<SessionSummary> {
     let mut name = None;
     for entry in &parsed.entries {
         if entry.value.get("type").and_then(Value::as_str) == Some("session_info") {
+            // Pi resolves the latest persisted session_info entry globally, even
+            // when that entry clears a name or sits outside the active branch.
             name = entry
                 .value
                 .get("name")
@@ -229,12 +228,9 @@ pub fn load_transcript(session: &SessionSummary) -> Result<Transcript> {
         .filter_map(|index| parsed.entries.get(*index))
         .collect::<Vec<_>>();
     let (turns, clean_events) = build_clean_conversation(&active_entries);
-    let compacted_windows = parsed
-        .entries
+    let compacted_windows = active_entries
         .iter()
-        .filter(|entry| {
-            entry.value.get("type").and_then(Value::as_str) == Some("compaction")
-        })
+        .filter(|entry| entry.value.get("type").and_then(Value::as_str) == Some("compaction"))
         .count();
 
     Ok(Transcript {
@@ -402,7 +398,11 @@ fn active_path(entries: &[PiEntry]) -> ActivePath {
 }
 
 fn append_full_events(entry: &PiEntry, sequence: &mut usize, events: &mut Vec<TranscriptEvent>) {
-    let entry_type = entry.value.get("type").and_then(Value::as_str).unwrap_or("");
+    let entry_type = entry
+        .value
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     match entry_type {
         "message" => append_message_events(entry, sequence, events),
         "model_change" => push_event(
@@ -425,8 +425,7 @@ fn append_full_events(entry: &PiEntry, sequence: &mut usize, events: &mut Vec<Tr
             Some("Thinking level changed".to_owned()),
             format!(
                 "Pi selected {} thinking.",
-                string_field(&entry.value, "thinkingLevel")
-                    .unwrap_or_else(|| "unknown".to_owned())
+                string_field(&entry.value, "thinkingLevel").unwrap_or_else(|| "unknown".to_owned())
             ),
         ),
         "compaction" => push_event(
@@ -489,8 +488,14 @@ fn append_full_events(entry: &PiEntry, sequence: &mut usize, events: &mut Vec<Tr
             EventKind::System,
             Some("Entry label changed".to_owned()),
             match string_field(&entry.value, "label") {
-                Some(label) => format!("{}: {label}", string_field(&entry.value, "targetId").unwrap_or_default()),
-                None => format!("Cleared label for {}.", string_field(&entry.value, "targetId").unwrap_or_default()),
+                Some(label) => format!(
+                    "{}: {label}",
+                    string_field(&entry.value, "targetId").unwrap_or_default()
+                ),
+                None => format!(
+                    "Cleared label for {}.",
+                    string_field(&entry.value, "targetId").unwrap_or_default()
+                ),
             },
         ),
         _ => {}
@@ -507,11 +512,12 @@ fn append_message_events(entry: &PiEntry, sequence: &mut usize, events: &mut Vec
             entry,
             EventKind::User,
             None,
-            message.get("content").map(content_text).unwrap_or_default(),
+            prompt_text(message),
         ),
         "assistant" => {
-            let stop_reason = message.get("stopReason").and_then(Value::as_str);
             let content = message.get("content").unwrap_or(&Value::Null);
+            let has_tools = assistant_has_tools(message);
+            let normally_complete = assistant_completed_normally(message) && !has_tools;
             let mut emitted_text = false;
             match content {
                 Value::Array(blocks) => {
@@ -519,15 +525,17 @@ fn append_message_events(entry: &PiEntry, sequence: &mut usize, events: &mut Vec
                         match block.get("type").and_then(Value::as_str) {
                             Some("text") => {
                                 emitted_text = true;
+                                let kind = match text_phase(block) {
+                                    Some(TextPhase::Commentary) => EventKind::Commentary,
+                                    Some(TextPhase::FinalAnswer) => EventKind::Answer,
+                                    None if normally_complete => EventKind::Answer,
+                                    None => EventKind::Commentary,
+                                };
                                 push_event(
                                     sequence,
                                     events,
                                     entry,
-                                    if stop_reason == Some("stop") {
-                                        EventKind::Answer
-                                    } else {
-                                        EventKind::Commentary
-                                    },
+                                    kind,
                                     assistant_title(message),
                                     block
                                         .get("text")
@@ -553,14 +561,8 @@ fn append_message_events(entry: &PiEntry, sequence: &mut usize, events: &mut Vec
                                 events,
                                 entry,
                                 EventKind::ToolCall,
-                                block
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned),
-                                block
-                                    .get("arguments")
-                                    .map(pretty_value)
-                                    .unwrap_or_default(),
+                                block.get("name").and_then(Value::as_str).map(str::to_owned),
+                                block.get("arguments").map(pretty_value).unwrap_or_default(),
                             ),
                             Some(kind) if kind.contains("image") => push_event(
                                 sequence,
@@ -580,7 +582,7 @@ fn append_message_events(entry: &PiEntry, sequence: &mut usize, events: &mut Vec
                         sequence,
                         events,
                         entry,
-                        if stop_reason == Some("stop") {
+                        if normally_complete {
                             EventKind::Answer
                         } else {
                             EventKind::Commentary
@@ -591,7 +593,7 @@ fn append_message_events(entry: &PiEntry, sequence: &mut usize, events: &mut Vec
                 }
                 _ => {}
             }
-            if !emitted_text && stop_reason == Some("stop") {
+            if !emitted_text && assistant_completed_normally(message) {
                 push_event(
                     sequence,
                     events,
@@ -684,8 +686,54 @@ fn append_message_events(entry: &PiEntry, sequence: &mut usize, events: &mut Vec
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TextPhase {
+    Commentary,
+    FinalAnswer,
+}
+
+#[derive(Clone, Debug)]
+struct CleanReply {
+    id: String,
+    event: TranscriptEvent,
+}
+
+#[derive(Clone, Debug)]
+struct AssistantRecord {
+    id: String,
+    sequence: usize,
+    timestamp: Option<String>,
+    event: Option<TranscriptEvent>,
+    stop_reason: AssistantStop,
+    has_tools: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AssistantStop {
+    Stop,
+    LegacyAbsent,
+    Aborted,
+    Error,
+    Length,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+struct PendingTurn {
+    id: String,
+    sequence: usize,
+    prompt: TranscriptEvent,
+    last_assistant: Option<AssistantRecord>,
+    completed: Option<CleanReply>,
+    last_text: Option<CleanReply>,
+    text_replies: usize,
+}
+
 fn build_clean_conversation(entries: &[&PiEntry]) -> (Vec<ConversationTurn>, Vec<TranscriptEvent>) {
     let mut turns = Vec::new();
+    let mut clean_events = Vec::new();
+    let mut current: Option<PendingTurn> = None;
+
     for entry in entries {
         if entry.value.get("type").and_then(Value::as_str) != Some("message") {
             continue;
@@ -693,145 +741,225 @@ fn build_clean_conversation(entries: &[&PiEntry]) -> (Vec<ConversationTurn>, Vec
         let message = entry.value.get("message").unwrap_or(&Value::Null);
         match message.get("role").and_then(Value::as_str) {
             Some("user") => {
-                finalize_open_turn(turns.last_mut());
-                let text = message.get("content").map(content_text).unwrap_or_default();
-                turns.push(ConversationTurn {
-                    turn_id: Some(entry.id.clone()),
+                if let Some(turn) = current.take() {
+                    append_clean_turn(turn, &mut turns, &mut clean_events);
+                }
+                let id = entry.id.clone();
+                current = Some(PendingTurn {
+                    id: id.clone(),
                     sequence: entry.sequence,
-                    prompts: vec![TranscriptEvent {
+                    prompt: TranscriptEvent {
                         sequence: entry.sequence,
                         timestamp: event_timestamp(entry, message),
-                        turn_id: Some(entry.id.clone()),
+                        turn_id: Some(id.clone()),
                         kind: EventKind::User,
                         title: None,
-                        text,
+                        text: prompt_text(message),
                         clean_text: None,
-                    }],
-                    final_answers: Vec::new(),
-                    partial_output: None,
-                    outcome: TurnOutcome::InProgress,
-                    status: None,
+                    },
+                    last_assistant: None,
+                    completed: None,
+                    last_text: None,
+                    text_replies: 0,
                 });
             }
             Some("assistant") => {
-                let Some(turn) = turns.last_mut() else {
+                let Some(turn) = current.as_mut() else {
+                    // Persisted assistants before the first user are orphans.
                     continue;
                 };
-                let text = assistant_text(message);
-                let event = (!text.is_empty()).then(|| TranscriptEvent {
+                let all_text = assistant_text(message, true);
+                let clean_text = assistant_text(message, false);
+                let has_tools = assistant_has_tools(message);
+                let stop_reason = assistant_stop(message);
+                let base_event = |text: String, kind| TranscriptEvent {
                     sequence: entry.sequence,
                     timestamp: event_timestamp(entry, message),
-                    turn_id: turn.turn_id.clone(),
-                    kind: if message.get("stopReason").and_then(Value::as_str) == Some("stop") {
-                        EventKind::Answer
-                    } else {
-                        EventKind::Commentary
-                    },
+                    turn_id: Some(turn.id.clone()),
+                    kind,
                     title: assistant_title(message),
                     text,
                     clean_text: None,
+                };
+
+                let any_reply = (!all_text.is_empty()).then(|| CleanReply {
+                    id: entry.id.clone(),
+                    event: base_event(all_text, EventKind::Commentary),
                 });
-                match message.get("stopReason").and_then(Value::as_str) {
-                    Some("stop") => {
-                        if let Some(event) = event {
-                            turn.final_answers.push(event);
-                        }
-                        turn.outcome = TurnOutcome::Completed;
-                        turn.status = if turn.final_answers.is_empty() {
-                            Some("Pi completed this turn, but no final answer was recorded.".to_owned())
-                        } else {
-                            None
-                        };
-                    }
-                    Some("aborted") => {
-                        if let Some(event) = event {
-                            turn.partial_output = Some(event);
-                        }
-                        turn.outcome = TurnOutcome::Aborted;
-                        turn.status = Some(assistant_status_text(message, "aborted"));
-                    }
-                    Some("error") => {
-                        if let Some(event) = event {
-                            turn.partial_output = Some(event);
-                        }
-                        turn.outcome = TurnOutcome::Error;
-                        turn.status = Some(assistant_status_text(message, "failed"));
-                    }
-                    Some("length") => {
-                        if let Some(event) = event {
-                            turn.partial_output = Some(event);
-                        }
-                        turn.outcome = TurnOutcome::Truncated;
-                        turn.status = Some(assistant_status_text(message, "reached its output limit"));
-                    }
-                    Some("toolUse" | "pending" | "deferred") | None | Some(_) => {
-                        if let Some(event) = event {
-                            turn.partial_output = Some(event);
-                        }
-                        turn.outcome = TurnOutcome::InProgress;
-                        turn.status = None;
-                    }
+                if let Some(reply) = &any_reply {
+                    turn.last_text = Some(reply.clone());
+                    turn.text_replies += 1;
                 }
+                if !clean_text.is_empty()
+                    && matches!(
+                        stop_reason,
+                        AssistantStop::Stop | AssistantStop::LegacyAbsent
+                    )
+                    && !has_tools
+                {
+                    turn.completed = Some(CleanReply {
+                        id: entry.id.clone(),
+                        event: base_event(clean_text, EventKind::Answer),
+                    });
+                }
+                turn.last_assistant = Some(AssistantRecord {
+                    id: entry.id.clone(),
+                    sequence: entry.sequence,
+                    timestamp: event_timestamp(entry, message),
+                    event: any_reply.map(|reply| reply.event),
+                    stop_reason,
+                    has_tools,
+                });
             }
+            // Tool results and Pi's custom/summary/settings messages neither
+            // start nor close a chronological user group.
             _ => {}
         }
     }
-    finalize_open_turn(turns.last_mut());
-    let clean_events = flatten_clean_turns(&turns);
+    if let Some(turn) = current {
+        append_clean_turn(turn, &mut turns, &mut clean_events);
+    }
     (turns, clean_events)
 }
 
-fn finalize_open_turn(turn: Option<&mut ConversationTurn>) {
-    let Some(turn) = turn else {
-        return;
+fn finish_clean_turn(turn: PendingTurn) -> ConversationTurn {
+    let mut result = ConversationTurn {
+        turn_id: Some(turn.id),
+        sequence: turn.sequence,
+        prompts: vec![turn.prompt],
+        final_answers: Vec::new(),
+        partial_output: None,
+        outcome: TurnOutcome::Waiting,
+        status: Some("No assistant reply recorded.".to_owned()),
+        reply_kind: ReplyKind::None,
+        reply_id: None,
+        hidden_replies: 0,
     };
-    if turn.outcome == TurnOutcome::InProgress && turn.status.is_none() {
-        turn.status = Some("This Pi turn had no persisted final completion and remains in progress.".to_owned());
+    let Some(last) = turn.last_assistant else {
+        return result;
+    };
+
+    result.outcome = match last.stop_reason {
+        AssistantStop::Error => TurnOutcome::Error,
+        AssistantStop::Aborted => TurnOutcome::Aborted,
+        AssistantStop::Length => TurnOutcome::Truncated,
+        _ => TurnOutcome::Incomplete,
+    };
+    result.status = Some(
+        match result.outcome {
+            TurnOutcome::Error => "Latest response failed.",
+            TurnOutcome::Aborted => "Latest response was interrupted.",
+            TurnOutcome::Truncated => "Latest response was truncated.",
+            _ => "No completed reply at this point.",
+        }
+        .to_owned(),
+    );
+
+    let failed = matches!(
+        last.stop_reason,
+        AssistantStop::Error | AssistantStop::Aborted | AssistantStop::Length
+    );
+    let selected = if failed {
+        if let Some(event) = last.event {
+            result.reply_kind = ReplyKind::Partial;
+            Some(CleanReply { id: last.id, event })
+        } else {
+            let selected = turn.completed.or(turn.last_text);
+            if selected.is_some() {
+                result.reply_kind = ReplyKind::Previous;
+            }
+            selected
+        }
+    } else if !last.has_tools
+        && turn
+            .completed
+            .as_ref()
+            .is_some_and(|completed| completed.id == last.id)
+    {
+        result.outcome = TurnOutcome::Completed;
+        result.status = None;
+        result.reply_kind = ReplyKind::Completed;
+        turn.completed
+    } else {
+        let has_completed = turn.completed.is_some();
+        let selected = turn.completed.or(turn.last_text);
+        if selected.is_some() {
+            result.reply_kind = if has_completed {
+                ReplyKind::Previous
+            } else {
+                ReplyKind::Partial
+            };
+        }
+        selected
+    };
+
+    if let Some(mut selected) = selected {
+        result.reply_id = Some(selected.id.clone());
+        match result.reply_kind {
+            ReplyKind::Completed => result.final_answers.push(selected.event),
+            ReplyKind::Partial => {
+                selected.event.kind = EventKind::Commentary;
+                selected.event.title = reply_title("Partial assistant reply", selected.event.title);
+                result.partial_output = Some(selected.event);
+            }
+            ReplyKind::Previous => {
+                // An earlier clean completion must never look like the latest
+                // assistant succeeded. It remains readable with an explicit label.
+                selected.event.kind = EventKind::Commentary;
+                selected.event.title = reply_title("Earlier assistant reply", selected.event.title);
+                result.partial_output = Some(selected.event);
+            }
+            ReplyKind::None => {}
+        }
     }
+    result.hidden_replies = turn
+        .text_replies
+        .saturating_sub(usize::from(result.reply_kind != ReplyKind::None));
+    result
 }
 
-fn flatten_clean_turns(turns: &[ConversationTurn]) -> Vec<TranscriptEvent> {
-    let mut events = Vec::new();
-    for turn in turns {
-        events.extend(turn.prompts.iter().cloned());
-        events.extend(turn.final_answers.iter().cloned());
-        if turn.final_answers.is_empty() {
-            if let Some(partial) = &turn.partial_output {
-                let mut partial = partial.clone();
-                partial.title = Some("Partial assistant output".to_owned());
-                events.push(partial);
-            }
-        }
-        if let Some(status) = &turn.status {
-            events.push(TranscriptEvent {
-                sequence: turn
-                    .final_answers
-                    .last()
-                    .or(turn.partial_output.as_ref())
-                    .map(|event| event.sequence.saturating_add(1))
-                    .unwrap_or_else(|| turn.sequence.saturating_add(1)),
-                timestamp: turn
-                    .final_answers
-                    .last()
-                    .or(turn.partial_output.as_ref())
-                    .and_then(|event| event.timestamp.clone()),
-                turn_id: turn.turn_id.clone(),
-                kind: EventKind::System,
-                title: Some(match turn.outcome {
-                    TurnOutcome::Completed => "No final answer",
-                    TurnOutcome::Aborted => "Turn aborted",
+fn append_clean_turn(
+    pending: PendingTurn,
+    turns: &mut Vec<ConversationTurn>,
+    events: &mut Vec<TranscriptEvent>,
+) {
+    // Status describes the latest attempt, even when the selected reply is older
+    // or that attempt contains no text. Waiting is anchored to the user prompt.
+    let (sequence, timestamp) = pending
+        .last_assistant
+        .as_ref()
+        .map(|last| (last.sequence, last.timestamp.clone()))
+        .unwrap_or_else(|| (pending.prompt.sequence, pending.prompt.timestamp.clone()));
+    let turn = finish_clean_turn(pending);
+    events.extend(turn.prompts.iter().cloned());
+    events.extend(turn.final_answers.iter().cloned());
+    if let Some(partial) = &turn.partial_output {
+        events.push(partial.clone());
+    }
+    if let Some(status) = &turn.status {
+        events.push(TranscriptEvent {
+            sequence,
+            timestamp,
+            turn_id: turn.turn_id.clone(),
+            kind: EventKind::System,
+            title: Some(
+                match turn.outcome {
+                    TurnOutcome::Waiting => "Waiting for assistant",
+                    TurnOutcome::Incomplete | TurnOutcome::InProgress => "Turn incomplete",
+                    TurnOutcome::Aborted => "Turn interrupted",
                     TurnOutcome::Error => "Turn failed",
                     TurnOutcome::Truncated => "Turn truncated",
                     TurnOutcome::RolledBack => "Turn rolled back",
-                    TurnOutcome::InProgress | TurnOutcome::Unknown => "Turn in progress",
+                    TurnOutcome::Completed => "Completed",
+                    TurnOutcome::Unknown => "Turn status unknown",
                 }
-                .to_owned()),
-                text: status.clone(),
-                clean_text: None,
-            });
-        }
+                .to_owned(),
+            ),
+            text: status.clone(),
+            clean_text: None,
+        });
     }
-    events
+    turns.push(turn);
 }
 
 fn push_event(
@@ -854,17 +982,74 @@ fn push_event(
     *sequence += 1;
 }
 
-fn assistant_text(message: &Value) -> String {
+fn assistant_text(message: &Value, include_commentary: bool) -> String {
     match message.get("content") {
-        Some(Value::String(text)) => text.clone(),
+        Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
         Some(Value::Array(blocks)) => blocks
             .iter()
             .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+            .filter(|block| include_commentary || text_phase(block) != Some(TextPhase::Commentary))
             .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .filter(|text| !text.trim().is_empty())
             .collect::<Vec<_>>()
             .join("\n\n"),
         _ => String::new(),
     }
+}
+
+fn text_phase(block: &Value) -> Option<TextPhase> {
+    let signature = block.get("textSignature")?.as_str()?;
+    if !signature.starts_with('{') {
+        return None;
+    }
+    let signature: Value = serde_json::from_str(signature).ok()?;
+    if signature.get("v").and_then(Value::as_f64) != Some(1.0) {
+        return None;
+    }
+    match signature.get("phase").and_then(Value::as_str) {
+        Some("commentary") => Some(TextPhase::Commentary),
+        Some("final_answer") => Some(TextPhase::FinalAnswer),
+        _ => None,
+    }
+}
+
+fn assistant_has_tools(message: &Value) -> bool {
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| block.get("type").and_then(Value::as_str) == Some("toolCall"))
+        })
+}
+
+fn assistant_stop(message: &Value) -> AssistantStop {
+    match message.get("stopReason") {
+        None => AssistantStop::LegacyAbsent,
+        Some(Value::String(reason)) => match reason.as_str() {
+            "stop" => AssistantStop::Stop,
+            "aborted" => AssistantStop::Aborted,
+            "error" => AssistantStop::Error,
+            "length" => AssistantStop::Length,
+            _ => AssistantStop::Other,
+        },
+        _ => AssistantStop::Other,
+    }
+}
+
+fn assistant_completed_normally(message: &Value) -> bool {
+    matches!(
+        assistant_stop(message),
+        AssistantStop::Stop | AssistantStop::LegacyAbsent
+    )
+}
+
+fn reply_title(prefix: &str, original: Option<String>) -> Option<String> {
+    Some(match original {
+        Some(original) => format!("{prefix} · {original}"),
+        None => prefix.to_owned(),
+    })
 }
 
 fn assistant_title(message: &Value) -> Option<String> {
@@ -925,6 +1110,48 @@ fn parse_timestamp_ms(timestamp: &str) -> Option<i64> {
         .map(|time| time.timestamp_millis())
 }
 
+fn prompt_text(message: &Value) -> String {
+    let content = message.get("content").unwrap_or(&Value::Null);
+    match content {
+        Value::String(text) => {
+            if text.is_empty() {
+                "[Empty user message]".to_owned()
+            } else {
+                text.clone()
+            }
+        }
+        Value::Array(blocks) => {
+            let text = blocks
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let images = blocks
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("image"))
+                .count();
+            let attachment = (images > 0).then(|| {
+                format!(
+                    "[{images} image{} attached]",
+                    if images == 1 { "" } else { "s" }
+                )
+            });
+            let prompt = [(!text.is_empty()).then_some(text), attachment]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if prompt.is_empty() {
+                "[Empty user message]".to_owned()
+            } else {
+                prompt
+            }
+        }
+        _ => "[Empty user message]".to_owned(),
+    }
+}
+
 fn content_text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
@@ -970,7 +1197,10 @@ fn redact_image_data(value: &mut Value) {
                 .is_some_and(|kind| kind.contains("image"))
             {
                 object.remove("data");
-                object.insert("placeholder".to_owned(), Value::String("[image]".to_owned()));
+                object.insert(
+                    "placeholder".to_owned(),
+                    Value::String("[image]".to_owned()),
+                );
             } else {
                 for item in object.values_mut() {
                     redact_image_data(item);
@@ -1007,25 +1237,401 @@ fn one_line(value: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Map, json};
 
-    #[test]
-    fn cycle_detection_terminates() {
-        let entry = |id: &str, parent: Option<&str>, sequence| PiEntry {
+    fn entry(id: &str, parent: Option<&str>, sequence: usize, value: Value) -> PiEntry {
+        PiEntry {
             sequence,
             id: id.to_owned(),
             parent_id: parent.map(str::to_owned),
             timestamp: None,
-            value: serde_json::json!({"type":"custom"}),
-        };
-        let entries = vec![entry("a", Some("b"), 0), entry("b", Some("a"), 1)];
-        let path = active_path(&entries);
+            value,
+        }
+    }
+
+    fn linear(values: Vec<Value>) -> Vec<PiEntry> {
+        values
+            .into_iter()
+            .enumerate()
+            .map(|(sequence, value)| {
+                let id = format!("e{sequence}");
+                let parent = sequence.checked_sub(1).map(|index| format!("e{index}"));
+                PiEntry {
+                    sequence,
+                    id,
+                    parent_id: parent,
+                    timestamp: None,
+                    value,
+                }
+            })
+            .collect()
+    }
+
+    fn clean(values: Vec<Value>) -> Vec<ConversationTurn> {
+        let entries = linear(values);
+        let branch = entries.iter().collect::<Vec<_>>();
+        build_clean_conversation(&branch).0
+    }
+
+    fn user(content: Value) -> Value {
+        json!({"type":"message", "message":{"role":"user", "content":content}})
+    }
+
+    fn text(value: &str) -> Value {
+        json!({"type":"text", "text":value})
+    }
+
+    fn phased_text(value: &str, phase: &str) -> Value {
+        json!({
+            "type":"text",
+            "text":value,
+            "textSignature": serde_json::to_string(&json!({
+                "v":1, "id":"msg_example", "phase":phase
+            })).unwrap()
+        })
+    }
+
+    fn assistant(content: Vec<Value>, stop_reason: Option<&str>) -> Value {
+        let mut message = Map::new();
+        message.insert("role".to_owned(), json!("assistant"));
+        message.insert("content".to_owned(), Value::Array(content));
+        message.insert("provider".to_owned(), json!("provider-under-test"));
+        message.insert("model".to_owned(), json!("model-under-test"));
+        if let Some(stop_reason) = stop_reason {
+            message.insert("stopReason".to_owned(), json!(stop_reason));
+        }
+        json!({"type":"message", "message":message})
+    }
+
+    fn tool_call() -> Value {
+        json!({"type":"toolCall", "id":"tool1", "name":"read", "arguments":{"path":"private"}})
+    }
+
+    fn thinking() -> Value {
+        json!({"type":"thinking", "thinking":"HIDDEN_REASONING"})
+    }
+
+    fn selected_reply(turn: &ConversationTurn) -> Option<&str> {
+        turn.final_answers
+            .first()
+            .or(turn.partial_output.as_ref())
+            .map(|event| event.text.as_str())
+    }
+
+    #[test]
+    fn groups_each_prompt_with_only_its_latest_completed_reply() {
+        let turns = clean(vec![
+            user(json!("First question")),
+            assistant(vec![text("Starting...")], Some("stop")),
+            json!({"type":"custom_message", "content":"NOTIFICATION_SECRET"}),
+            assistant(vec![text("Reading"), tool_call()], Some("toolUse")),
+            json!({"type":"message", "message":{"role":"toolResult", "content":[text("TOOL_OUTPUT_SECRET")]}}),
+            assistant(vec![text("Actual answer")], Some("stop")),
+            user(json!("Second question")),
+            assistant(vec![text("Second answer")], Some("stop")),
+        ]);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(selected_reply(&turns[0]), Some("Actual answer"));
+        assert_eq!(turns[0].hidden_replies, 2);
+        assert_eq!(selected_reply(&turns[1]), Some("Second answer"));
+    }
+
+    #[test]
+    fn filters_only_explicit_commentary_blocks_in_a_completed_message() {
+        let turns = clean(vec![
+            user(json!("Question")),
+            assistant(
+                vec![
+                    thinking(),
+                    phased_text("COMMENTARY", "commentary"),
+                    phased_text("Final part one", "final_answer"),
+                    phased_text("Final part two", "final_answer"),
+                ],
+                Some("stop"),
+            ),
+        ]);
+        assert_eq!(
+            selected_reply(&turns[0]),
+            Some("Final part one\n\nFinal part two")
+        );
+        assert_eq!(turns[0].outcome, TurnOutcome::Completed);
+        assert_eq!(turns[0].reply_kind, ReplyKind::Completed);
+    }
+
+    #[test]
+    fn untagged_providers_and_legacy_signatures_use_normal_completion() {
+        let signatures = [
+            "msg_legacy",
+            "{broken",
+            r#"{"v":2,"phase":"commentary"}"#,
+            r#"{"v":1,"phase":"future"}"#,
+            "null",
+        ];
+        for signature in signatures {
+            let mut block = text("Legacy answer");
+            block["textSignature"] = json!(signature);
+            assert_eq!(text_phase(&block), None);
+            let turns = clean(vec![user(json!("Q")), assistant(vec![block], Some("stop"))]);
+            assert_eq!(selected_reply(&turns[0]), Some("Legacy answer"));
+        }
+
+        let turns = clean(vec![
+            user(json!("Question")),
+            assistant(
+                vec![thinking(), text("I finished!"), tool_call()],
+                Some("toolUse"),
+            ),
+            assistant(vec![thinking(), text("Plain K3 answer")], Some("stop")),
+        ]);
+        assert_eq!(selected_reply(&turns[0]), Some("Plain K3 answer"));
+    }
+
+    #[test]
+    fn commentary_only_and_tool_responses_remain_incomplete() {
+        let commentary = clean(vec![
+            user(json!("Q")),
+            assistant(
+                vec![phased_text("Only an update", "commentary")],
+                Some("stop"),
+            ),
+        ]);
+        assert_eq!(commentary[0].outcome, TurnOutcome::Incomplete);
+        assert_eq!(commentary[0].reply_kind, ReplyKind::Partial);
+        assert_eq!(selected_reply(&commentary[0]), Some("Only an update"));
+
+        let with_previous = clean(vec![
+            user(json!("Q")),
+            assistant(vec![text("Earlier answer")], Some("stop")),
+            assistant(vec![text("Continuing..."), tool_call()], Some("toolUse")),
+        ]);
+        assert_eq!(with_previous[0].reply_kind, ReplyKind::Previous);
+        assert_eq!(selected_reply(&with_previous[0]), Some("Earlier answer"));
+        assert_eq!(
+            with_previous[0].partial_output.as_ref().unwrap().kind,
+            EventKind::Commentary
+        );
+        assert!(
+            with_previous[0]
+                .partial_output
+                .as_ref()
+                .unwrap()
+                .title
+                .as_deref()
+                .unwrap()
+                .starts_with("Earlier assistant reply")
+        );
+
+        let tool_only = clean(vec![
+            user(json!("Q")),
+            assistant(vec![thinking(), tool_call()], Some("toolUse")),
+            json!({"type":"message", "message":{"role":"toolResult", "content":[text("SECRET")]}}),
+        ]);
+        assert_eq!(selected_reply(&tool_only[0]), None);
+        assert_eq!(tool_only[0].outcome, TurnOutcome::Incomplete);
+    }
+
+    #[test]
+    fn failures_retain_own_partial_or_label_an_earlier_reply() {
+        for (reason, outcome) in [
+            ("aborted", TurnOutcome::Aborted),
+            ("error", TurnOutcome::Error),
+            ("length", TurnOutcome::Truncated),
+        ] {
+            let partial = clean(vec![
+                user(json!("Q")),
+                assistant(vec![text("Older answer")], Some("stop")),
+                assistant(vec![thinking(), text("Partial output")], Some(reason)),
+            ]);
+            assert_eq!(partial[0].outcome, outcome);
+            assert_eq!(partial[0].reply_kind, ReplyKind::Partial);
+            assert_eq!(selected_reply(&partial[0]), Some("Partial output"));
+
+            let previous = clean(vec![
+                user(json!("Q")),
+                assistant(vec![text("Older answer")], Some("stop")),
+                assistant(Vec::new(), Some(reason)),
+            ]);
+            assert_eq!(previous[0].outcome, outcome);
+            assert_eq!(previous[0].reply_kind, ReplyKind::Previous);
+            assert_eq!(selected_reply(&previous[0]), Some("Older answer"));
+        }
+    }
+
+    #[test]
+    fn status_uses_latest_attempt_time_even_without_text_or_with_an_earlier_reply() {
+        for with_previous in [false, true] {
+            for reason in ["error", "aborted", "length", "toolUse"] {
+                let mut values = vec![user(json!("Question"))];
+                if with_previous {
+                    values.push(assistant(vec![text("Earlier answer")], Some("stop")));
+                }
+                values.push(assistant(Vec::new(), Some(reason)));
+                let mut entries = linear(values);
+                for entry in &mut entries {
+                    entry.timestamp = Some(format!("2026-09-09T00:0{}:00Z", entry.sequence));
+                }
+                let latest = entries.last().unwrap();
+                let (turns, events) = build_clean_conversation(&entries.iter().collect::<Vec<_>>());
+                let status = events.last().unwrap();
+                assert_eq!(status.kind, EventKind::System);
+                assert_eq!(status.timestamp, latest.timestamp);
+                assert_eq!(status.sequence, latest.sequence);
+                if with_previous {
+                    let earlier = turns[0].partial_output.as_ref().unwrap();
+                    assert_eq!(earlier.timestamp, entries[1].timestamp);
+                    assert_ne!(earlier.timestamp, status.timestamp);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn successful_retry_replaces_failed_partial_and_status() {
+        let turns = clean(vec![
+            user(json!("Q")),
+            assistant(vec![text("Partial")], Some("error")),
+            assistant(vec![text("Recovered")], Some("stop")),
+        ]);
+        assert_eq!(selected_reply(&turns[0]), Some("Recovered"));
+        assert_eq!(turns[0].outcome, TurnOutcome::Completed);
+        assert_eq!(turns[0].status, None);
+    }
+
+    #[test]
+    fn waiting_empty_and_image_prompts_are_preserved_without_base64() {
+        let turns = clean(vec![
+            user(json!("")),
+            user(json!([{ "type":"image", "data":"BASE64_SECRET", "mimeType":"image/png" }])),
+            user(json!([
+                {"type":"text", "text":"Look"},
+                {"type":"image", "data":"ONE"},
+                {"type":"image", "data":"TWO"}
+            ])),
+        ]);
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[0].prompts[0].text, "[Empty user message]");
+        assert_eq!(turns[1].prompts[0].text, "[1 image attached]");
+        assert_eq!(turns[2].prompts[0].text, "Look\n\n[2 images attached]");
+        assert!(
+            turns
+                .iter()
+                .all(|turn| turn.outcome == TurnOutcome::Waiting)
+        );
+        assert!(!format!("{turns:?}").contains("BASE64_SECRET"));
+    }
+
+    #[test]
+    fn custom_entries_do_not_split_groups_and_orphan_assistants_are_ignored() {
+        let turns = clean(vec![
+            assistant(vec![text("Orphan")], Some("stop")),
+            user(json!("Q")),
+            assistant(vec![text("Waiting")], Some("stop")),
+            json!({"type":"custom_message", "id":"notify", "content":"notification"}),
+            json!({"type":"custom", "customType":"settings", "data":{"x":1}}),
+            assistant(vec![text("Done")], Some("stop")),
+            user(json!("<background-task-notification> this is my question")),
+        ]);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(selected_reply(&turns[0]), Some("Done"));
+        assert_eq!(selected_reply(&turns[1]), None);
+    }
+
+    #[test]
+    fn pending_unknown_and_tool_legacy_stops_are_not_success() {
+        for reason in ["pending", "future"] {
+            let turns = clean(vec![
+                user(json!("Q")),
+                assistant(vec![text("Not final")], Some(reason)),
+            ]);
+            assert_eq!(turns[0].outcome, TurnOutcome::Incomplete);
+        }
+        let empty = clean(vec![
+            user(json!("Q")),
+            assistant(vec![thinking()], Some("stop")),
+        ]);
+        assert_eq!(empty[0].outcome, TurnOutcome::Incomplete);
+
+        let legacy = clean(vec![
+            user(json!("Q")),
+            assistant(vec![text("Legacy")], None),
+        ]);
+        assert_eq!(legacy[0].outcome, TurnOutcome::Completed);
+        let legacy_tool = clean(vec![
+            user(json!("Q")),
+            assistant(vec![text("Legacy update"), tool_call()], None),
+        ]);
+        assert_eq!(legacy_tool[0].outcome, TurnOutcome::Incomplete);
+    }
+
+    #[test]
+    fn active_path_uses_last_leaf_excludes_siblings_and_keeps_compaction_ancestry() {
+        let entries = vec![
+            entry("u", None, 0, user(json!("Before compaction"))),
+            entry(
+                "a",
+                Some("u"),
+                1,
+                assistant(vec![text("Original answer")], Some("stop")),
+            ),
+            entry(
+                "sibling",
+                Some("u"),
+                2,
+                assistant(vec![text("Sibling answer")], Some("stop")),
+            ),
+            entry(
+                "compact",
+                Some("a"),
+                3,
+                json!({
+                    "type":"compaction", "summary":"summary",
+                    "retainedTail":[
+                        {"role":"user", "content":"DUPLICATE PROMPT"},
+                        {"role":"assistant", "content":[text("DUPLICATE ANSWER")], "stopReason":"stop"}
+                    ]
+                }),
+            ),
+            entry("u2", Some("compact"), 4, user(json!("After compaction"))),
+            entry(
+                "a2",
+                Some("u2"),
+                5,
+                assistant(vec![text("New answer")], Some("stop")),
+            ),
+        ];
+        let active = active_path(&entries);
+        let branch = active
+            .indices
+            .iter()
+            .map(|index| &entries[*index])
+            .collect::<Vec<_>>();
+        let turns = build_clean_conversation(&branch).0;
+        assert_eq!(turns.len(), 2);
+        assert_eq!(selected_reply(&turns[0]), Some("Original answer"));
+        assert_eq!(selected_reply(&turns[1]), Some("New answer"));
+        assert!(!format!("{turns:?}").contains("Sibling answer"));
+        assert!(!format!("{turns:?}").contains("DUPLICATE"));
+    }
+
+    #[test]
+    fn corrupt_ancestry_is_bounded_and_diagnosed() {
+        let cycle = vec![
+            entry("a", Some("b"), 0, json!({"type":"custom"})),
+            entry("b", Some("a"), 1, json!({"type":"custom"})),
+        ];
+        let path = active_path(&cycle);
         assert_eq!(path.corrupt_links, 1);
         assert_eq!(path.indices.len(), 2);
+
+        let missing = vec![entry("leaf", Some("missing"), 0, user(json!("Q")))];
+        let path = active_path(&missing);
+        assert_eq!(path.corrupt_links, 1);
+        assert_eq!(path.indices, vec![0]);
     }
 
     #[test]
     fn content_images_are_placeholders() {
-        let text = content_text(&serde_json::json!([
+        let text = content_text(&json!([
             {"type":"text", "text":"hello"},
             {"type":"image", "mimeType":"image/png", "data":"private-base64"}
         ]));

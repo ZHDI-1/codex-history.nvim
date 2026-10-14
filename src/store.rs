@@ -62,19 +62,7 @@ pub fn global_search_candidates(
                 continue;
             }
         };
-        for (event_index, event) in transcript.visible_events(mode).enumerate() {
-            candidates.push(SearchCandidate {
-                backend: session.backend.clone(),
-                session_id: session.id.clone(),
-                session_title: session.title(),
-                workspace: session.workspace.clone(),
-                started: session.timestamp_label(),
-                event_index,
-                kind: event.kind,
-                event_title: event.title.clone(),
-                text: event.displayed_text(mode).to_owned(),
-            });
-        }
+        candidates.extend(crate::search::event_candidates(&transcript, mode));
     }
     (candidates, warnings)
 }

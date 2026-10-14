@@ -25,11 +25,7 @@ pub fn catalog(backend: &dyn HistoryBackend) -> Result<Value> {
     Ok(catalog_value(backend, &scan))
 }
 
-pub fn transcript(
-    backend: &dyn HistoryBackend,
-    session_id: &str,
-    mode: ViewMode,
-) -> Result<Value> {
+pub fn transcript(backend: &dyn HistoryBackend, session_id: &str, mode: ViewMode) -> Result<Value> {
     let scan = backend.scan()?;
     let session = find_session(&scan.workspaces, session_id)
         .with_context(|| format!("session not found: {session_id}"))?;
@@ -60,14 +56,13 @@ pub fn search(backend: &dyn HistoryBackend, mode: ViewMode) -> Result<Value> {
             "label": candidate.kind.label(),
             "title": candidate.event_title,
             "text": candidate.text,
+            "context_before": candidate.context_before,
+            "context_after": candidate.context_after,
         })).collect::<Vec<_>>(),
     }))
 }
 
-pub fn resolve_session(
-    backend: &dyn HistoryBackend,
-    session_id: &str,
-) -> Result<SessionSummary> {
+pub fn resolve_session(backend: &dyn HistoryBackend, session_id: &str) -> Result<SessionSummary> {
     let scan = backend.scan()?;
     find_session(&scan.workspaces, session_id)
         .cloned()
@@ -79,10 +74,7 @@ pub fn catalog_value(backend: &dyn HistoryBackend, scan: &ScanResult) -> Value {
     let mut object = Map::new();
     object.insert("protocol_version".to_owned(), json!(PROTOCOL_VERSION));
     object.insert("backend".to_owned(), json!(metadata.descriptor.id));
-    object.insert(
-        "backend_label".to_owned(),
-        json!(metadata.descriptor.label),
-    );
+    object.insert("backend_label".to_owned(), json!(metadata.descriptor.label));
     object.insert("backend_root".to_owned(), json!(metadata.root));
     object.insert("backend_root_label".to_owned(), json!(metadata.root_label));
     for (key, path) in metadata.path_fields {
@@ -117,7 +109,16 @@ pub fn transcript_value(transcript: &Transcript, mode: ViewMode) -> Value {
         "session": session_value(&transcript.session),
         "malformed_lines": transcript.malformed_lines,
         "answer_count": transcript.answer_count(),
+        "clean_answer_count": transcript.clean_answer_count(),
         "turn_count": transcript.turns.len(),
+        "turns": transcript.turns.iter().map(|turn| json!({
+            "turn_id": turn.turn_id,
+            "outcome": turn.outcome.label(),
+            "reply_kind": turn.reply_kind.label(),
+            "reply_id": turn.reply_id,
+            "hidden_replies": turn.hidden_replies,
+            "status": turn.status,
+        })).collect::<Vec<_>>(),
         "diagnostics": {
             "indexed_prompt_count": transcript.diagnostics.indexed_prompt_count,
             "rollout_user_message_count": transcript.diagnostics.rollout_user_message_count,

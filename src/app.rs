@@ -4,10 +4,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::{
     backend::{BackendDescriptor, CODEX_BACKEND},
-    model::{
-        RenderedTranscript, SearchCandidate, SessionSummary, Transcript, ViewMode, Workspace,
-        one_line,
-    },
+    model::{RenderedTranscript, SearchCandidate, SessionSummary, Transcript, ViewMode, Workspace},
+    search,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,6 +40,7 @@ pub enum AppAction {
     GlobalFuzzySearch,
     LoadSession(SessionSummary),
     LoadSessionAt(SessionSummary, usize),
+    LoadSessionLine(SessionSummary, usize, usize),
     ReloadCatalog,
     ReloadTranscript(SessionSummary),
     Export,
@@ -53,6 +52,15 @@ pub enum FuzzyTarget {
     Workspace(usize),
     Session(usize),
     TranscriptEvent(usize),
+    TranscriptLine {
+        event_index: usize,
+        line_index: usize,
+    },
+    GlobalTranscriptLine {
+        session_id: String,
+        event_index: usize,
+        line_index: usize,
+    },
     GlobalTranscriptEvent {
         session_id: String,
         event_index: usize,
@@ -64,6 +72,8 @@ pub struct FuzzyCandidate {
     pub target: FuzzyTarget,
     pub display: String,
     pub search_text: String,
+    pub preview: Option<std::sync::Arc<search::TranscriptPreview>>,
+    pub preview_line: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -71,6 +81,12 @@ pub struct FuzzyRequest {
     pub prompt: String,
     pub query: String,
     pub candidates: Vec<FuzzyCandidate>,
+}
+
+#[derive(Clone, Debug)]
+pub enum AppStatus {
+    Info(String),
+    Error(String),
 }
 
 #[derive(Debug)]
@@ -93,10 +109,10 @@ pub struct App {
     pub session_filter: String,
     pub search_query: String,
     pub search_match: Option<usize>,
-    pending_fuzzy_event: Option<usize>,
+    pending_fuzzy_event: Option<(usize, Option<usize>)>,
     pub input: Option<InputState>,
     pub help: bool,
-    pub status: Option<String>,
+    pub status: Option<AppStatus>,
     pub export_dir: PathBuf,
 }
 
@@ -176,11 +192,7 @@ impl App {
         }
     }
 
-    pub fn select_backend(
-        &mut self,
-        descriptor: BackendDescriptor,
-        workspaces: Vec<Workspace>,
-    ) {
+    pub fn select_backend(&mut self, descriptor: BackendDescriptor, workspaces: Vec<Workspace>) {
         self.backend = Some(descriptor);
         self.workspaces = workspaces;
         self.screen = Screen::Workspaces;
@@ -255,6 +267,10 @@ impl App {
     pub fn ensure_rendered(&mut self, width: usize) {
         let rebuild = self.rendered.width != width || self.rendered.mode != self.view_mode;
         if rebuild {
+            let source = self
+                .search_match
+                .and_then(|index| self.rendered.lines.get(index))
+                .and_then(|line| line.source);
             self.rendered = self
                 .transcript
                 .as_ref()
@@ -262,8 +278,14 @@ impl App {
                 .unwrap_or_default();
             self.clamp_scroll();
             self.search_match = None;
-            if let Some(event_index) = self.pending_fuzzy_event.take() {
-                self.select_rendered_event(event_index);
+            if let Some((event_index, line_index)) = self.pending_fuzzy_event.take() {
+                if let Some(line_index) = line_index {
+                    self.select_rendered_line(event_index, line_index);
+                } else {
+                    self.select_rendered_event(event_index);
+                }
+            } else if let Some((event_index, line_index)) = source {
+                self.select_rendered_line(event_index, line_index);
             }
         }
     }
@@ -277,9 +299,19 @@ impl App {
         self.screen = Screen::Transcript;
         self.scroll = 0;
         self.search_match = None;
-        self.pending_fuzzy_event = event_index;
+        self.pending_fuzzy_event = event_index.map(|index| (index, None));
         self.rendered = RenderedTranscript::default();
         self.status = None;
+    }
+
+    pub fn open_transcript_line(
+        &mut self,
+        transcript: Transcript,
+        event_index: usize,
+        line_index: usize,
+    ) {
+        self.open_transcript(transcript);
+        self.pending_fuzzy_event = Some((event_index, Some(line_index)));
     }
 
     pub fn replace_catalog(&mut self, workspaces: Vec<Workspace>) {
@@ -364,7 +396,11 @@ impl App {
     }
 
     pub fn set_status(&mut self, status: impl Into<String>) {
-        self.status = Some(status.into());
+        self.status = Some(AppStatus::Info(status.into()));
+    }
+
+    pub fn set_error(&mut self, error: impl Into<String>) {
+        self.status = Some(AppStatus::Error(error.into()));
     }
 
     pub fn fuzzy_request(&self) -> FuzzyRequest {
@@ -380,7 +416,12 @@ impl App {
                         let display = format!("{}  ·  {}", backend.label, backend.description);
                         FuzzyCandidate {
                             target: FuzzyTarget::Backend(index),
-                            search_text: format!("{} {} {}", backend.id, backend.label, backend.description),
+                            preview: None,
+                            preview_line: 1,
+                            search_text: format!(
+                                "{} {} {}",
+                                backend.id, backend.label, backend.description
+                            ),
                             display,
                         }
                     })
@@ -402,6 +443,8 @@ impl App {
                         );
                         FuzzyCandidate {
                             target: FuzzyTarget::Workspace(index),
+                            preview: None,
+                            preview_line: 1,
                             search_text: display.clone(),
                             display,
                         }
@@ -427,6 +470,8 @@ impl App {
                                 );
                                 FuzzyCandidate {
                                     target: FuzzyTarget::Session(index),
+                                    preview: None,
+                                    preview_line: 1,
                                     search_text: display.clone(),
                                     display,
                                 }
@@ -437,8 +482,8 @@ impl App {
             },
             Screen::Transcript => FuzzyRequest {
                 prompt: match self.view_mode {
-                    ViewMode::Full => "Full transcript",
-                    ViewMode::AnswersOnly => "Clean turns",
+                    ViewMode::Full => "Transcript lines · full",
+                    ViewMode::AnswersOnly => "Transcript lines · clean",
                 }
                 .to_owned(),
                 query: self.search_query.clone(),
@@ -446,31 +491,21 @@ impl App {
                     .transcript
                     .as_ref()
                     .map(|transcript| {
-                        transcript
-                            .visible_events(self.view_mode)
-                            .enumerate()
-                            .map(|(index, event)| {
-                                let title = event
-                                    .title
-                                    .as_deref()
-                                    .map(|title| format!(" · {title}"))
-                                    .unwrap_or_default();
-                                let display = format!(
-                                    "{}{}  ·  {}",
-                                    event.kind.label(),
-                                    title,
-                                    one_line(event.displayed_text(self.view_mode), 160)
-                                );
-                                FuzzyCandidate {
-                                    target: FuzzyTarget::TranscriptEvent(index),
-                                    search_text: format!(
-                                        "{}{} {}",
-                                        event.kind.label(),
-                                        title,
-                                        event.displayed_text(self.view_mode)
-                                    ),
-                                    display,
-                                }
+                        search::event_candidates(transcript, self.view_mode)
+                            .iter()
+                            .flat_map(|candidate| {
+                                search::line_hits(candidate)
+                                    .into_iter()
+                                    .map(|hit| FuzzyCandidate {
+                                        target: FuzzyTarget::TranscriptLine {
+                                            event_index: candidate.event_index,
+                                            line_index: hit.line_index,
+                                        },
+                                        search_text: hit.display.clone(),
+                                        display: hit.display,
+                                        preview: Some(hit.preview),
+                                        preview_line: hit.preview_line,
+                                    })
                             })
                             .collect()
                     })
@@ -488,43 +523,27 @@ impl App {
         };
         FuzzyRequest {
             prompt: match self.view_mode {
-                ViewMode::Full => "All sessions · full",
-                ViewMode::AnswersOnly => "All sessions · clean",
+                ViewMode::Full => "All session lines · full",
+                ViewMode::AnswersOnly => "All session lines · clean",
             }
             .to_owned(),
             query: query.to_owned(),
             candidates: candidates
                 .iter()
-                .map(|candidate| {
-                    let title = candidate
-                        .event_title
-                        .as_deref()
-                        .map(|title| format!(" · {title}"))
-                        .unwrap_or_default();
-                    FuzzyCandidate {
-                        target: FuzzyTarget::GlobalTranscriptEvent {
-                            session_id: candidate.session_id.clone(),
-                            event_index: candidate.event_index,
-                        },
-                        display: format!(
-                            "{}  ·  {}  ·  {}{}  ·  {}",
-                            candidate.workspace,
-                            candidate.session_title,
-                            candidate.kind.label(),
-                            title,
-                            one_line(&candidate.text, 160)
-                        ),
-                        search_text: format!(
-                            "{} {} {} {} {}{} {}",
-                            candidate.workspace,
-                            candidate.session_title,
-                            candidate.session_id,
-                            candidate.started,
-                            candidate.kind.label(),
-                            title,
-                            candidate.text
-                        ),
-                    }
+                .flat_map(|candidate| {
+                    search::line_hits(candidate)
+                        .into_iter()
+                        .map(|hit| FuzzyCandidate {
+                            target: FuzzyTarget::GlobalTranscriptLine {
+                                session_id: candidate.session_id.clone(),
+                                event_index: candidate.event_index,
+                                line_index: hit.line_index,
+                            },
+                            search_text: hit.display.clone(),
+                            display: hit.display,
+                            preview: Some(hit.preview),
+                            preview_line: hit.preview_line,
+                        })
                 })
                 .collect(),
         }
@@ -553,6 +572,28 @@ impl App {
                 .cloned()
                 .map(AppAction::LoadSession)
                 .unwrap_or(AppAction::None),
+            FuzzyTarget::TranscriptLine {
+                event_index,
+                line_index,
+            } => {
+                self.select_rendered_line(event_index, line_index);
+                AppAction::None
+            }
+            FuzzyTarget::GlobalTranscriptLine {
+                session_id,
+                event_index,
+                line_index,
+            } => {
+                match self.apply_fuzzy_selection(FuzzyTarget::GlobalTranscriptEvent {
+                    session_id,
+                    event_index,
+                }) {
+                    AppAction::LoadSessionAt(session, _) => {
+                        AppAction::LoadSessionLine(session, event_index, line_index)
+                    }
+                    other => other,
+                }
+            }
             FuzzyTarget::TranscriptEvent(event_index) => {
                 self.select_rendered_event(event_index);
                 AppAction::None
@@ -788,7 +829,9 @@ impl App {
     }
 
     fn clamp_list_cursor(&mut self) {
-        self.backend_cursor = self.backend_cursor.min(self.backends.len().saturating_sub(1));
+        self.backend_cursor = self
+            .backend_cursor
+            .min(self.backends.len().saturating_sub(1));
         self.workspace_cursor = self
             .workspace_cursor
             .min(self.filtered_workspace_indices().len().saturating_sub(1));
@@ -806,6 +849,24 @@ impl App {
         );
     }
 
+    fn select_rendered_line(&mut self, event_index: usize, line_index: usize) {
+        if let Some(index) = self
+            .rendered
+            .lines
+            .iter()
+            .position(|line| line.source == Some((event_index, line_index)))
+        {
+            self.search_match = Some(index);
+            self.scroll = index.saturating_sub(self.viewport_height / 3);
+            self.clamp_scroll();
+            self.set_status(format!(
+                "Message {} · line {}",
+                event_index + 1,
+                line_index + 1
+            ));
+        }
+    }
+
     fn select_rendered_event(&mut self, event_index: usize) {
         let header = self
             .rendered
@@ -819,7 +880,7 @@ impl App {
             self.scroll = header.saturating_sub(1);
             self.clamp_scroll();
             self.search_match = Some(header);
-            self.status = Some(format!(
+            self.set_status(format!(
                 "Selected event {} of {}",
                 event_index + 1,
                 self.rendered
@@ -852,11 +913,11 @@ impl App {
                 self.search_match = Some(index);
                 self.scroll = index.saturating_sub(1);
                 self.clamp_scroll();
-                self.status = Some(format!("Match at line {} of {}", index + 1, length));
+                self.set_status(format!("Match at line {} of {}", index + 1, length));
                 return;
             }
         }
-        self.status = Some(format!("No match for “{}”", self.search_query));
+        self.set_status(format!("No match for “{}”", self.search_query));
     }
 }
 
@@ -888,6 +949,61 @@ mod tests {
     }
 
     #[test]
+    fn backend_picker_selects_before_catalog_and_back_returns_only_for_unspecified_backend() {
+        let backends = crate::backend::builtin_backends();
+        let mut picker = App::new_picker(&backends, PathBuf::new(), ViewMode::AnswersOnly);
+        assert_eq!(picker.screen, Screen::Backends);
+        assert!(picker.workspaces.is_empty());
+        assert!(picker.backend.is_none());
+        assert!(matches!(
+            picker.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            AppAction::SelectBackend(ref id) if id == "codex"
+        ));
+
+        picker.select_backend(backends[0], vec![workspace("/work/picked")]);
+        assert_eq!(picker.screen, Screen::Workspaces);
+        assert_eq!(picker.backend, Some(backends[0]));
+        assert!(matches!(
+            picker.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)),
+            AppAction::ReloadCatalog
+        ));
+        assert!(matches!(
+            picker.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            AppAction::DeselectBackend
+        ));
+        assert_eq!(picker.screen, Screen::Backends);
+        assert!(picker.workspaces.is_empty());
+
+        let mut explicit = App::new_selected(
+            backends[1],
+            vec![workspace("/work/explicit")],
+            PathBuf::new(),
+            ViewMode::AnswersOnly,
+            false,
+        );
+        assert!(matches!(
+            explicit.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            AppAction::None
+        ));
+        assert_eq!(explicit.screen, Screen::Workspaces);
+        assert_eq!(explicit.backend, Some(backends[1]));
+    }
+
+    #[test]
+    fn backend_picker_fuzzy_candidates_come_from_the_registry() {
+        let backends = crate::backend::builtin_backends();
+        let mut app = App::new_picker(&backends, PathBuf::new(), ViewMode::AnswersOnly);
+        let request = app.fuzzy_request();
+        assert_eq!(request.prompt, "Backends");
+        assert_eq!(request.candidates.len(), 2);
+        assert!(request.candidates[1].search_text.contains("Pi"));
+        assert!(matches!(
+            app.apply_fuzzy_selection(FuzzyTarget::Backend(1)),
+            AppAction::SelectBackend(ref id) if id == "pi"
+        ));
+    }
+
+    #[test]
     fn scoped_fuzzy_workspace_candidates_respect_the_active_filter() {
         let mut app = App::new(
             vec![workspace("/work/alpha"), workspace("/work/beta")],
@@ -914,8 +1030,12 @@ mod tests {
             path: PathBuf::from("session.jsonl"),
             workspace: "/work/alpha".to_owned(),
             created_at_ms: 0,
+            backend: "codex".to_owned(),
+            backend_label: "Codex".to_owned(),
+            name: None,
             source: "cli".to_owned(),
             cli_version: None,
+            schema_version: None,
             agent_path: None,
             archived: false,
             size_bytes: 0,

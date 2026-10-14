@@ -1,21 +1,32 @@
-*codex-history.txt*                  Browse local Codex sessions in Neovim
+*codex-history.txt*             Browse local Codex and Pi sessions in Neovim
 
 ===============================================================================
 CONTENTS                                                   *codex-history-contents*
 
 1. Introduction                                      |codex-history-introduction|
 2. Setup                                                    |codex-history-setup|
-3. Commands                                              |codex-history-commands|
-4. Buffer mappings                                      |codex-history-mappings|
+3. Backends                                              |codex-history-backends|
+4. Commands                                              |codex-history-commands|
+5. Theme                                                  |codex-history-theme|
+6. Buffer mappings                                      |codex-history-mappings|
+7. Clean Pi history                                    |codex-history-pi-clean|
 
 ===============================================================================
 INTRODUCTION                                         *codex-history-introduction*
 
-Codex History opens a read-only browser for workspaces, sessions, and session
-transcripts. The Neovim UI uses the same Rust parser and Markdown exporter as
-the codex-history terminal application. Transcript buffers use the `markdown`
-filetype and start Neovim's Markdown Tree-sitter parser when it is available.
-A missing parser does not prevent the transcript from opening.
+Codex History opens a read-only browser for Codex and Pi workspaces, sessions,
+and transcripts. Its Neovim UI uses the same Rust parsers, clean-turn model,
+search and Markdown exporter as the terminal application.
+
+With the default backend=nil, the first page is a backend picker populated by
+the Rust `backends` command. No history is scanned until Codex or Pi is selected.
+An explicit backend opens its workspace page directly. Going back from the
+workspace page returns to the picker only when the backend was originally
+unspecified.
+
+Transcript buffers use the `markdown` filetype and start Neovim's Markdown
+Tree-sitter parser when available. A missing parser does not prevent browsing.
+All browser buffers are `nofile`, nonmodifiable and read-only.
 
 ===============================================================================
 SETUP                                                       *codex-history-setup*
@@ -25,50 +36,177 @@ explicit setup call. Optional configuration:
 >
   require("codex_history").setup({
     command = "codex-history",
-    codex_home = nil,       -- $CODEX_HOME or ~/.codex
-    export_dir = nil,       -- backend default: current directory
-    active_only = false,
+    backend = nil,           -- nil picker; "codex" or "pi" bypasses it
+    codex_home = nil,        -- $CODEX_HOME or ~/.codex
+    pi_home = nil,           -- $PI_CODING_AGENT_DIR or ~/.pi/agent
+    pi_sessions_dir = nil,   -- explicit Pi session scan root
+    export_dir = nil,        -- backend default: current directory
+    active_only = false,     -- hides Codex archives; irrelevant to Pi
     open_cmd = "tabnew",
     mappings = true,
-    fzf_lua_opts = {},    -- merged into Codex History fzf-lua pickers
+    fzf_lua_opts = {},       -- merged into fzf-lua picker options
+    theme = "auto",          -- "auto", "dark", "light", or false
+    palette = {
+      common = { accent = "#d79921" },
+      dark = {},
+      light = {},
+    },
   })
 <
 `command` may also be a list, which is useful while developing:
 >
   command = { "cargo", "run", "--quiet", "--" }
 <
+Each browser buffer owns a snapshot of this configuration and its selected
+backend. Later setup() calls and concurrently open buffers cannot reroute that
+buffer's navigation, refresh, mode, search or export requests.
+
+===============================================================================
+BACKENDS                                                 *codex-history-backends*
+
+Codex root precedence:
+
+  1. codex_home / --codex-home
+  2. $CODEX_HOME
+  3. ~/.codex
+
+Codex scans sessions recursively and includes archived_sessions unless
+active_only / --active-only is set.
+
+pi_home means Pi's agent/config directory, not its sessions directory:
+
+  1. pi_home / --pi-home
+  2. $PI_CODING_AGENT_DIR
+  3. ~/.pi/agent
+
+Pi's actual sessions root has independent precedence:
+
+  1. pi_sessions_dir / --pi-sessions-dir
+  2. $PI_CODING_AGENT_SESSION_DIR
+  3. <resolved-pi-home>/sessions
+
+Flat custom Pi roots and Pi's normal nested cwd roots are both scanned
+recursively. Provider directory options may all be configured while using the
+picker; only the selected provider scans. active_only has no Pi effect.
+
+Noninteractive catalog/transcript/search/export commands default to Codex when
+no backend is supplied, preserving protocol-v1 automation. The `backends`
+command lists descriptors without scanning history.
+
 ===============================================================================
 COMMANDS                                                 *codex-history-commands*
 
-:CodexHistory                 Open the browser.
-:CodexHistoryRefresh          Refresh the current view.
+:CodexHistory                 Open picker or explicit-backend browser.
+:CodexHistoryRefresh          Refresh the current backend/view.
 :CodexHistoryBack             Return to the parent view.
 :CodexHistoryFull             Load the full current transcript.
-:CodexHistoryAnswers          Load reconstructed human turns only.
-:CodexHistoryToggle           Toggle the transcript mode.
-:CodexHistoryExport [dir]     Export reconstructed human turns to Markdown.
+:CodexHistoryAnswers          Load chronological clean turns only.
+:CodexHistoryToggle           Toggle transcript mode.
+:CodexHistoryExport [dir]     Export clean turns to provider-labelled Markdown.
 :CodexHistorySearch           Fuzzy search the current browser scope.
-:CodexHistorySearchAll        Fuzzy search events across all sessions.
+:CodexHistorySearchAll        Search this buffer's selected backend sessions.
+
+===============================================================================
+THEME                                                      *codex-history-theme*
+
+The browser uses official medium-contrast Gruvbox colors without requiring a
+colorscheme plugin. theme="auto" follows 'background' on open and after
+OptionSet background or ColorScheme. Forced "dark"/"light" snapshots do not
+change. theme=false retains editor styling.
+
+Highlights are defined in a per-browser namespace and activated only for
+windows showing that browser. The previous window namespace is restored when
+leaving or wiping it, so ordinary windows and global Normal/colorscheme
+highlights are untouched. Native Markdown and Tree-sitter groups fall back to
+the editor. Picker styling remains controlled by fzf-lua/fzf_lua_opts.
+
+palette supports optional common, dark and light tables. Common overrides are
+applied first, then the active variant. Values must be exactly #RRGGBB;
+unknown sections/roles are errors. Supported roles:
+
+  foreground background muted border selection_bg selection_fg accent
+  accent_fg search_bg search_fg user answer commentary reasoning tool_call
+  tool_result system error
+
+The terminal CLI uses --theme auto|dark|light and --theme-file PATH. Auto is a
+one-time startup query, not live OS theme tracking. It uses bounded OSC 10/11
+detection, then COLORFGBG, then dark. Machine JSON commands do not query the
+terminal or load theme files.
 
 ===============================================================================
 BUFFER MAPPINGS                                         *codex-history-mappings*
 
-<CR>          Open the workspace or session under the cursor.
+<CR>          Select a backend or open the workspace/session under the cursor.
 <BS>          Return to the parent view.
 q             Close the browser.
 ?             Show help.
-<leader>co    Open the workspace or session under the cursor.
+<leader>co    Select/open the item under the cursor.
 <leader>cb    Return to the parent view.
 <leader>cr    Refresh the current view.
-<leader>ct    Toggle full and clean-turn transcript modes.
-<leader>ce    Export reconstructed human turns.
+<leader>ct    Toggle full and clean transcript modes.
+<leader>ce    Export chronological clean turns.
 <leader>cs    Fuzzy search the current scope.
-<leader>cS    Fuzzy search events across all sessions.
+<leader>cS    Fuzzy search the selected backend's sessions.
 
-Use Neovim's normal /, n, and N commands to search transcript buffers.
-The plugin does not set direct l, h, r, v, f, e, s, or S mappings.
+Use Neovim's normal /, n, and N commands to search transcript buffers. The
+plugin does not set direct l, h, r, v, f, e, s, or S mappings.
 
-The fuzzy picker uses fzf-lua when available and otherwise calls
-vim.ui.select(). Global search respects the current full/clean transcript mode.
+Transcript/global fuzzy search lists individual non-empty chat lines:
+  workspace · session title · M2:L21 | chat text
+Location metadata comes first. Rows stay left-aligned while searching; long
+paths/titles are shortened, with complete metadata available in the preview.
+
+The preview contains the full session in the current clean/full mode. It opens
+at the highlighted match, with line numbers and a location marker; nothing is
+clipped out, and earlier/later messages remain scrollable.
+
+With fzf-lua, this is a native Neovim buffer preview. <CR> opens the exact line;
+Ctrl-/ toggles the preview, Ctrl-U/Ctrl-D scroll, Ctrl-G returns to the match,
+and F2 focuses the preview for native navigation (i returns to search). Esc
+cancels the picker. The preview moves below results on narrow screens. Layout
+and controls can be customized through fzf_lua_opts.
+
+Without fzf-lua, vim.ui.select() lists the lines. Selection opens a read-only
+full transcript popup: <CR> jumps to the original match, j/k or Ctrl-U/Ctrl-D
+scroll, g/G reaches the top/end, and Esc or q cancels. Catalog
+pickers remain navigation lists. Native /, n, N behavior is unchanged.
+
+===============================================================================
+CLEAN PI HISTORY                                         *codex-history-pi-clean*
+
+Full mode shows semantic records across the stored Pi JSONL file, including
+sibling branches. Clean mode and export walk parentId ancestry from the last
+persisted valid leaf. They retain original active ancestral messages across
+compaction and do not duplicate compaction retainedTail data.
+
+Each persisted user message starts a chronological group; the next user closes
+it. Custom messages, tools, summaries and settings are not boundaries. One
+latest reply is selected per prompt. A completed reply must have nonblank text,
+no toolCall, and stopReason "stop" (or an absent reason in a legacy message).
+Pending/unknown/tool stops are incomplete.
+
+Only text blocks whose parseable v=1 textSignature explicitly says commentary
+are removed from completed text. Final, untagged, opaque, malformed,
+unknown-version and future metadata remains readable. There is no provider
+allowlist, so untagged K3 and other providers work normally.
+
+The latest assistant controls status. Error, abort and length retain their own
+readable partial output. If empty, an older reply is clearly labelled "Earlier
+assistant reply" rather than final. A successful retry replaces failure output.
+No assistant is waiting. Empty prompts and image-count placeholders remain
+visible; image data is not rendered.
+
+This is chronological grouping, not task-completion detection:
+
+- sendUserMessage entries create ordinary user boundaries.
+- A background answer after a later prompt belongs to that later group.
+- Live branch navigation without an appended record does not persist the leaf;
+  an offline reader follows the file's last persisted leaf.
+- Data actually discarded by an external importer cannot be reconstructed.
+
+Broken/missing parent links, duplicate IDs and cycles are bounded and counted in
+transcript diagnostics. The latest persisted session_info name is catalog title
+metadata, never a synthetic prompt. Pi header version is a storage schema
+version, not a CLI version.
 
 vim:tw=78:ts=8:noet:ft=help:norl:

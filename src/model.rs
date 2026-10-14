@@ -34,10 +34,12 @@ impl SessionSummary {
             .as_deref()
             .map(|name| one_line(name, 84))
             .filter(|title| !title.is_empty())
-            .or_else(|| self.prompts
-            .first()
-            .map(|prompt| one_line(&prompt.text, 84))
-            .filter(|title| !title.is_empty()))
+            .or_else(|| {
+                self.prompts
+                    .first()
+                    .map(|prompt| one_line(&prompt.text, 84))
+                    .filter(|title| !title.is_empty())
+            })
             .or_else(|| {
                 self.agent_path
                     .as_deref()
@@ -149,6 +151,8 @@ impl TranscriptEvent {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TurnOutcome {
     Completed,
+    Waiting,
+    Incomplete,
     Aborted,
     Error,
     Truncated,
@@ -162,12 +166,34 @@ impl TurnOutcome {
     pub fn label(self) -> &'static str {
         match self {
             Self::Completed => "completed",
+            Self::Waiting => "waiting",
+            Self::Incomplete => "incomplete",
             Self::Aborted => "aborted",
             Self::Error => "error",
             Self::Truncated => "truncated",
             Self::RolledBack => "rolled_back",
             Self::InProgress => "in_progress",
             Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReplyKind {
+    Completed,
+    Partial,
+    Previous,
+    #[default]
+    None,
+}
+
+impl ReplyKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Partial => "partial",
+            Self::Previous => "previous",
+            Self::None => "none",
         }
     }
 }
@@ -181,6 +207,9 @@ pub struct ConversationTurn {
     pub partial_output: Option<TranscriptEvent>,
     pub outcome: TurnOutcome,
     pub status: Option<String>,
+    pub reply_kind: ReplyKind,
+    pub reply_id: Option<String>,
+    pub hidden_replies: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -197,6 +226,8 @@ pub struct TranscriptDiagnostics {
 
 #[derive(Clone, Debug)]
 pub struct SearchCandidate {
+    /// Shared once per session; never duplicated for each line hit or sent in JSON.
+    pub preview: std::sync::Arc<crate::search::TranscriptPreview>,
     pub backend: String,
     pub session_id: String,
     pub session_title: String,
@@ -206,6 +237,9 @@ pub struct SearchCandidate {
     pub kind: EventKind,
     pub event_title: Option<String>,
     pub text: String,
+    /// Bounded excerpts from the adjacent visible messages, never hidden events.
+    pub context_before: Vec<String>,
+    pub context_after: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -226,8 +260,17 @@ impl Transcript {
         }
     }
 
+    /// Stored full-transcript answers. This preserves the v1 Codex protocol metric.
     pub fn answer_count(&self) -> usize {
         self.events
+            .iter()
+            .filter(|event| event.kind == EventKind::Answer)
+            .count()
+    }
+
+    /// Successful replies selected by the clean-turn projection.
+    pub fn clean_answer_count(&self) -> usize {
+        self.clean_events
             .iter()
             .filter(|event| event.kind == EventKind::Answer)
             .count()
@@ -255,6 +298,8 @@ pub struct RenderedLine {
     pub text: String,
     pub kind: EventKind,
     pub header: bool,
+    /// Zero-based visible event and original body line (shared by wrapped rows).
+    pub source: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -269,7 +314,7 @@ impl RenderedTranscript {
         let body_width = width.saturating_sub(4).max(12);
         let mut lines = Vec::new();
 
-        for event in transcript.visible_events(mode) {
+        for (event_index, event) in transcript.visible_events(mode).enumerate() {
             let time = event
                 .timestamp
                 .as_deref()
@@ -285,6 +330,7 @@ impl RenderedTranscript {
                 text: format!("{time}{}{suffix}", event.kind.label()),
                 kind: event.kind,
                 header: true,
+                source: None,
             });
 
             let text = event.displayed_text(mode);
@@ -293,14 +339,16 @@ impl RenderedTranscript {
                     text: "  (empty)".to_owned(),
                     kind: event.kind,
                     header: false,
+                    source: None,
                 });
             } else {
-                for source_line in text.lines() {
+                for (line_index, source_line) in text.lines().enumerate() {
                     if source_line.is_empty() {
                         lines.push(RenderedLine {
                             text: String::new(),
                             kind: event.kind,
                             header: false,
+                            source: Some((event_index, line_index)),
                         });
                         continue;
                     }
@@ -309,6 +357,7 @@ impl RenderedTranscript {
                             text: format!("  {wrapped}"),
                             kind: event.kind,
                             header: false,
+                            source: Some((event_index, line_index)),
                         });
                     }
                 }
@@ -318,6 +367,7 @@ impl RenderedTranscript {
                 text: String::new(),
                 kind: event.kind,
                 header: false,
+                source: None,
             });
         }
 

@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context, Result};
 
-use crate::model::Transcript;
+use crate::model::{ReplyKind, Transcript};
 
 pub fn export_answers(transcript: &Transcript, directory: &Path) -> Result<PathBuf> {
     fs::create_dir_all(directory)
@@ -43,7 +43,9 @@ pub fn export_answers(transcript: &Transcript, directory: &Path) -> Result<PathB
 pub fn render_markdown(transcript: &Transcript) -> String {
     let session = &transcript.session;
     let mut output = String::new();
-    output.push_str("# Codex session: ");
+    output.push_str("# ");
+    output.push_str(&session.backend_label);
+    output.push_str(" session: ");
     output.push_str(&session.title());
     output.push_str("\n\n");
     output.push_str(&format!(
@@ -55,7 +57,7 @@ pub fn render_markdown(transcript: &Transcript) -> String {
         "- **Session ID:** `{}`\n",
         escape_inline_code(&session.id)
     ));
-    output.push_str("- **View:** Human turns, final answers, and interrupted-turn status\n\n");
+    output.push_str("- **View:** Chronological user prompts with the latest reply and status\n\n");
 
     for (turn_index, turn) in transcript.turns.iter().enumerate() {
         output.push_str(&format!(
@@ -79,7 +81,10 @@ pub fn render_markdown(transcript: &Transcript) -> String {
                 output.push_str("\n\n");
             }
         } else if let Some(partial) = &turn.partial_output {
-            output.push_str("### Assistant · Partial output\n\n");
+            output.push_str(match turn.reply_kind {
+                ReplyKind::Previous => "### Assistant · Earlier reply\n\n",
+                _ => "### Assistant · Partial output\n\n",
+            });
             output.push_str(partial.text.trim());
             output.push_str("\n\n");
         }
@@ -108,7 +113,11 @@ fn export_basename(transcript: &Transcript) -> String {
         chrono::DateTime::<chrono::Utc>::from_timestamp_millis(transcript.session.created_at_ms)
             .map(|time| time.format("%Y%m%d-%H%M").to_string())
             .unwrap_or_else(|| "unknown-date".to_owned());
-    format!("codex-{slug}-{date}-{}", transcript.session.short_id())
+    format!(
+        "{}-{slug}-{date}-{}",
+        transcript.session.backend,
+        transcript.session.short_id()
+    )
 }
 
 fn slug(value: &str) -> String {
@@ -141,8 +150,8 @@ fn escape_inline_code(value: &str) -> String {
 mod tests {
     use super::*;
     use crate::model::{
-        ConversationTurn, EventKind, SessionSummary, TranscriptDiagnostics, TranscriptEvent,
-        TurnOutcome,
+        ConversationTurn, EventKind, ReplyKind, SessionSummary, TranscriptDiagnostics,
+        TranscriptEvent, TurnOutcome,
     };
 
     #[test]
@@ -153,8 +162,12 @@ mod tests {
                 path: PathBuf::from("session.jsonl"),
                 workspace: "/tmp/demo".to_owned(),
                 created_at_ms: 0,
+                backend: "codex".to_owned(),
+                backend_label: "Codex".to_owned(),
+                name: None,
                 source: "cli".to_owned(),
                 cli_version: None,
+                schema_version: None,
                 agent_path: None,
                 archived: false,
                 size_bytes: 0,
@@ -194,6 +207,9 @@ mod tests {
                 partial_output: None,
                 outcome: TurnOutcome::Completed,
                 status: None,
+                reply_kind: ReplyKind::Completed,
+                reply_id: None,
+                hidden_replies: 0,
             }],
             diagnostics: TranscriptDiagnostics::default(),
             malformed_lines: 0,

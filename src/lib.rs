@@ -4,5 +4,7 @@ pub mod backends;
 pub mod export;
 pub mod machine;
 pub mod model;
+pub mod search;
 pub mod store;
+pub mod theme;
 pub mod ui;

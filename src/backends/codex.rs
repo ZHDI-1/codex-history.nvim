@@ -12,9 +12,9 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use crate::{
-    backend::{BackendMetadata, HistoryBackend, CODEX_BACKEND},
+    backend::{BackendMetadata, CODEX_BACKEND, HistoryBackend},
     model::{
-        ConversationTurn, EventKind, IndexedPrompt, SessionSummary, Transcript,
+        ConversationTurn, EventKind, IndexedPrompt, ReplyKind, SessionSummary, Transcript,
         TranscriptDiagnostics, TranscriptEvent, TurnOutcome,
     },
     store::{self, ScanResult},
@@ -810,6 +810,9 @@ fn group_human_prompts(prompts: Vec<TranscriptEvent>) -> Vec<ConversationTurn> {
                 partial_output: None,
                 outcome: TurnOutcome::Unknown,
                 status: None,
+                reply_kind: ReplyKind::None,
+                reply_id: None,
+                hidden_replies: 0,
             });
         }
     }
@@ -873,6 +876,15 @@ fn assign_turn_outputs(
                 TurnOutcome::Completed
             }
         });
+        turn.reply_kind = if turn.final_answers.is_empty() {
+            if turn.partial_output.is_some() {
+                ReplyKind::Partial
+            } else {
+                ReplyKind::None
+            }
+        } else {
+            ReplyKind::Completed
+        };
         turn.status = turn_status(turn.outcome, info, turn.final_answers.is_empty());
     }
 }
@@ -896,6 +908,8 @@ fn turn_status(
             Some("Codex completed this turn, but no final answer was recorded.".to_owned())
         }
         TurnOutcome::Completed => None,
+        TurnOutcome::Waiting => Some("No assistant reply recorded.".to_owned()),
+        TurnOutcome::Incomplete => Some("No completed reply at this point.".to_owned()),
         TurnOutcome::Aborted => Some(format!(
             "Codex aborted this turn: {}.",
             info.and_then(|info| info.aborted_reason.as_deref())
@@ -946,6 +960,8 @@ fn flatten_clean_turns(turns: &[ConversationTurn]) -> Vec<TranscriptEvent> {
                     .and_then(|event| event.timestamp.clone()),
                 turn.turn_id.clone(),
                 match turn.outcome {
+                    TurnOutcome::Waiting => "Waiting for assistant",
+                    TurnOutcome::Incomplete => "Turn incomplete",
                     TurnOutcome::Aborted => "Turn aborted",
                     TurnOutcome::Error => "Turn failed",
                     TurnOutcome::Truncated => "Turn truncated",

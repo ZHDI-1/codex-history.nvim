@@ -27,10 +27,44 @@ pub const PI_BACKEND: BackendDescriptor = BackendDescriptor {
     description: "Pi coding agent sessions",
 };
 
-static BUILTIN_BACKENDS: [BackendDescriptor; 2] = [CODEX_BACKEND, PI_BACKEND];
+type BackendFactory = fn(&BackendOptions) -> Result<Box<dyn HistoryBackend>>;
 
-pub fn builtin_backends() -> &'static [BackendDescriptor] {
-    &BUILTIN_BACKENDS
+#[derive(Clone, Copy)]
+struct BackendRegistration {
+    descriptor: BackendDescriptor,
+    create: BackendFactory,
+}
+
+fn create_codex(options: &BackendOptions) -> Result<Box<dyn HistoryBackend>> {
+    Ok(Box::new(CodexSource::discover(
+        options.codex_home.clone(),
+        options.include_archived,
+    )?))
+}
+
+fn create_pi(options: &BackendOptions) -> Result<Box<dyn HistoryBackend>> {
+    Ok(Box::new(PiSource::discover(
+        options.pi_home.clone(),
+        options.pi_sessions_dir.clone(),
+    )?))
+}
+
+static BUILTIN_BACKENDS: [BackendRegistration; 2] = [
+    BackendRegistration {
+        descriptor: CODEX_BACKEND,
+        create: create_codex,
+    },
+    BackendRegistration {
+        descriptor: PI_BACKEND,
+        create: create_pi,
+    },
+];
+
+pub fn builtin_backends() -> Vec<BackendDescriptor> {
+    BUILTIN_BACKENDS
+        .iter()
+        .map(|registration| registration.descriptor)
+        .collect()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -58,31 +92,26 @@ pub trait HistoryBackend: std::fmt::Debug {
 }
 
 pub fn backend_descriptor(id: &str) -> Option<BackendDescriptor> {
-    builtin_backends()
+    BUILTIN_BACKENDS
         .iter()
-        .copied()
-        .find(|descriptor| descriptor.id == id)
+        .find(|registration| registration.descriptor.id == id)
+        .map(|registration| registration.descriptor)
 }
 
 pub fn create_backend(id: &str, options: &BackendOptions) -> Result<Box<dyn HistoryBackend>> {
-    match id {
-        "codex" => Ok(Box::new(CodexSource::discover(
-            options.codex_home.clone(),
-            options.include_archived,
-        )?)),
-        "pi" => Ok(Box::new(PiSource::discover(
-            options.pi_home.clone(),
-            options.pi_sessions_dir.clone(),
-        )?)),
-        _ => {
-            let choices = builtin_backends()
-                .iter()
-                .map(|descriptor| descriptor.id)
-                .collect::<Vec<_>>()
-                .join(", ");
-            anyhow::bail!("unknown backend {id:?}; expected one of: {choices}")
-        }
+    if let Some(registration) = BUILTIN_BACKENDS
+        .iter()
+        .find(|registration| registration.descriptor.id == id)
+    {
+        return (registration.create)(options);
     }
+
+    let choices = BUILTIN_BACKENDS
+        .iter()
+        .map(|registration| registration.descriptor.id)
+        .collect::<Vec<_>>()
+        .join(", ");
+    anyhow::bail!("unknown backend {id:?}; expected one of: {choices}")
 }
 
 pub fn default_machine_backend(options: &BackendOptions) -> Result<Box<dyn HistoryBackend>> {
