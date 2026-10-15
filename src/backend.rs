@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 use anyhow::{Context, Result};
 
 use crate::{
-    backends::{codex::CodexSource, pi::PiSource},
+    backends::{claude::ClaudeSource, codex::CodexSource, pi::PiSource},
     model::{SessionSummary, Transcript},
     store::ScanResult,
 };
@@ -25,6 +25,12 @@ pub const PI_BACKEND: BackendDescriptor = BackendDescriptor {
     id: "pi",
     label: "Pi",
     description: "Pi coding agent sessions",
+};
+
+pub const CLAUDE_BACKEND: BackendDescriptor = BackendDescriptor {
+    id: "claude",
+    label: "Claude Code",
+    description: "Claude Code sessions",
 };
 
 type BackendFactory = fn(&BackendOptions) -> Result<Box<dyn HistoryBackend>>;
@@ -49,7 +55,13 @@ fn create_pi(options: &BackendOptions) -> Result<Box<dyn HistoryBackend>> {
     )?))
 }
 
-static BUILTIN_BACKENDS: [BackendRegistration; 2] = [
+fn create_claude(options: &BackendOptions) -> Result<Box<dyn HistoryBackend>> {
+    Ok(Box::new(ClaudeSource::discover(
+        options.claude_home.clone(),
+    )?))
+}
+
+static BUILTIN_BACKENDS: [BackendRegistration; 3] = [
     BackendRegistration {
         descriptor: CODEX_BACKEND,
         create: create_codex,
@@ -57,6 +69,10 @@ static BUILTIN_BACKENDS: [BackendRegistration; 2] = [
     BackendRegistration {
         descriptor: PI_BACKEND,
         create: create_pi,
+    },
+    BackendRegistration {
+        descriptor: CLAUDE_BACKEND,
+        create: create_claude,
     },
 ];
 
@@ -72,6 +88,7 @@ pub struct BackendOptions {
     pub codex_home: Option<PathBuf>,
     pub pi_home: Option<PathBuf>,
     pub pi_sessions_dir: Option<PathBuf>,
+    pub claude_home: Option<PathBuf>,
     pub include_archived: bool,
 }
 

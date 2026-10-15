@@ -1,4 +1,5 @@
 codex-history-backends	codex-history.txt	/*codex-history-backends*
+codex-history-claude-clean	codex-history.txt	/*codex-history-claude-clean*
 codex-history-commands	codex-history.txt	/*codex-history-commands*
 codex-history-contents	codex-history.txt	/*codex-history-contents*
 codex-history-introduction	codex-history.txt	/*codex-history-introduction*

@@ -1,0 +1,5 @@
+{"parentUuid":null,"isSidechain":false,"userType":"external","entrypoint":"cli","cwd":"/work/legacy","sessionId":"33333333-3333-4333-8333-333333333333","version":"1.0.0","gitBranch":"main","uuid":"l1","timestamp":"2026-08-01T00:00:01.000Z","type":"user","message":{"role":"user","content":"Legacy question"}}
+{"parentUuid":"l1","isSidechain":false,"userType":"external","entrypoint":"cli","cwd":"/work/legacy","sessionId":"33333333-3333-4333-8333-333333333333","version":"1.0.0","gitBranch":"main","uuid":"l2","timestamp":"2026-08-01T00:00:02.000Z","type":"assistant","message":{"role":"assistant","model":"claude-fixture","content":[{"type":"text","text":"Legacy answer"}]}}
+{"type":"ai-title","aiTitle":"Legacy AI title","sessionId":"33333333-3333-4333-8333-333333333333"}
+{"parentUuid":null,"isSidechain":true,"userType":"external","entrypoint":"cli","cwd":"/work/legacy","sessionId":"33333333-3333-4333-8333-333333333333","version":"1.0.0","gitBranch":"main","uuid":"s1","timestamp":"2026-08-01T00:00:03.000Z","type":"user","message":{"role":"user","content":"SIDECHAIN_SECRET"}}
+not valid json

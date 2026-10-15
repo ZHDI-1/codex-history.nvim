@@ -8,6 +8,7 @@ local defaults = {
   codex_home = nil,
   pi_home = nil,
   pi_sessions_dir = nil,
+  claude_home = nil,
   export_dir = nil,
   active_only = false,
   open_cmd = "tabnew",
@@ -18,6 +19,8 @@ local defaults = {
 }
 
 local config = vim.deepcopy(defaults)
+-- Labels for an explicit backend before the Rust catalog reports its own.
+local backend_labels = { codex = "Codex", pi = "Pi", claude = "Claude Code" }
 local states = {}
 local namespace = vim.api.nvim_create_namespace("codex-history")
 local search_namespace = vim.api.nvim_create_namespace("codex-history-search-match")
@@ -51,6 +54,9 @@ local function command_args(state, parts, export_override)
   end
   if request_config.pi_sessions_dir and request_config.pi_sessions_dir ~= "" then
     vim.list_extend(args, { "--pi-sessions-dir", vim.fn.expand(request_config.pi_sessions_dir) })
+  end
+  if request_config.claude_home and request_config.claude_home ~= "" then
+    vim.list_extend(args, { "--claude-home", vim.fn.expand(request_config.claude_home) })
   end
   if request_config.active_only then
     table.insert(args, "--active-only")
@@ -102,7 +108,7 @@ end
 local function history_title(state)
   local label = state.backend_label
   if not label and state.backend then
-    label = state.backend == "pi" and "Pi" or state.backend == "codex" and "Codex" or state.backend
+    label = backend_labels[state.backend] or state.backend
   end
   return label and (string.upper(label) .. " HISTORY") or "SESSION HISTORY"
 end
@@ -1027,9 +1033,7 @@ function M.open()
     line_items = {},
     request_config = request_config,
     backend = selected_backend,
-    backend_label = selected_backend == "codex" and "Codex"
-      or selected_backend == "pi" and "Pi"
-      or selected_backend,
+    backend_label = backend_labels[selected_backend] or selected_backend,
     backend_picker = selected_backend == nil,
   }
   states[buf] = state

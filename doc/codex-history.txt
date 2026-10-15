@@ -1,4 +1,4 @@
-*codex-history.txt*             Browse local Codex and Pi sessions in Neovim
+*codex-history.txt*   Browse local Codex, Pi and Claude Code sessions in Neovim
 
 ===============================================================================
 CONTENTS                                                   *codex-history-contents*
@@ -10,16 +10,18 @@ CONTENTS                                                   *codex-history-conten
 5. Theme                                                  |codex-history-theme|
 6. Buffer mappings                                      |codex-history-mappings|
 7. Clean Pi history                                    |codex-history-pi-clean|
+8. Clean Claude Code history                       |codex-history-claude-clean|
 
 ===============================================================================
 INTRODUCTION                                         *codex-history-introduction*
 
-Codex History opens a read-only browser for Codex and Pi workspaces, sessions,
-and transcripts. Its Neovim UI uses the same Rust parsers, clean-turn model,
-search and Markdown exporter as the terminal application.
+Codex History opens a read-only browser for Codex, Pi and Claude Code
+workspaces, sessions, and transcripts. Its Neovim UI uses the same Rust
+parsers, clean-turn model, search and Markdown exporter as the terminal
+application.
 
 With the default backend=nil, the first page is a backend picker populated by
-the Rust `backends` command. No history is scanned until Codex or Pi is selected.
+the Rust `backends` command. No history is scanned until a backend is selected.
 An explicit backend opens its workspace page directly. Going back from the
 workspace page returns to the picker only when the backend was originally
 unspecified.
@@ -36,12 +38,13 @@ explicit setup call. Optional configuration:
 >
   require("codex_history").setup({
     command = "codex-history",
-    backend = nil,           -- nil picker; "codex" or "pi" bypasses it
+    backend = nil,           -- nil picker; "codex", "pi" or "claude" bypass it
     codex_home = nil,        -- $CODEX_HOME or ~/.codex
     pi_home = nil,           -- $PI_CODING_AGENT_DIR or ~/.pi/agent
     pi_sessions_dir = nil,   -- explicit Pi session scan root
+    claude_home = nil,       -- $CLAUDE_CONFIG_DIR or ~/.claude
     export_dir = nil,        -- backend default: current directory
-    active_only = false,     -- hides Codex archives; irrelevant to Pi
+    active_only = false,     -- hides Codex archives; Codex only
     open_cmd = "tabnew",
     mappings = true,
     fzf_lua_opts = {},       -- merged into fzf-lua picker options
@@ -86,8 +89,20 @@ Pi's actual sessions root has independent precedence:
   3. <resolved-pi-home>/sessions
 
 Flat custom Pi roots and Pi's normal nested cwd roots are both scanned
-recursively. Provider directory options may all be configured while using the
-picker; only the selected provider scans. active_only has no Pi effect.
+recursively.
+
+claude_home means Claude Code's config directory:
+
+  1. claude_home / --claude-home
+  2. $CLAUDE_CONFIG_DIR
+  3. ~/.claude
+
+Sessions are <claude-home>/projects/*/*.jsonl, one directory per workspace and
+one file per session. Per-session subagents/ and tool-results/ directories are
+skipped. Sessions are grouped by their first recorded cwd.
+
+Provider directory options may all be configured while using the picker; only
+the selected provider scans. active_only affects only Codex.
 
 Noninteractive catalog/transcript/search/export commands default to Codex when
 no backend is supplied, preserving protocol-v1 automation. The `backends`
@@ -208,5 +223,38 @@ Broken/missing parent links, duplicate IDs and cycles are bounded and counted in
 transcript diagnostics. The latest persisted session_info name is catalog title
 metadata, never a synthetic prompt. Pi header version is a storage schema
 version, not a CLI version.
+
+===============================================================================
+CLEAN CLAUDE CODE HISTORY                           *codex-history-claude-clean*
+
+Records with uuid and parentUuid form a tree. The active path runs from the
+last uuid record back to the root. A compact_boundary has a null parentUuid;
+its logicalParentUuid leads to the record before the compaction, so earlier
+turns stay in the clean view. isSidechain records are ignored.
+
+A /branch session's records carry forkedFrom.sessionId. When the path leaves
+the file, it continues in the parent session's file in the same directory and
+drops uuids already included. A link back to a record already walked in a
+branch file (the copied compaction tail) also leaves the file.
+
+Rewound branches are shown, not hidden. A sibling subtree off the active path
+counts only if it contains a typed prompt; parallel tool calls and results do
+not. Full mode titles rewound records "Rewound branch", and clean mode adds one
+"Rewound branch" summary at each fork point. Siblings come only from the file
+in which the walk passed the fork point.
+
+A prompt is a user record that is not isMeta, not isCompactSummary and has no
+tool_result. <command-name> is a slash command; it is dropped from clean mode
+when its next record is <local-command-stdout>. "[Request interrupted by user"
+marks the turn as aborted. <task-notification> is a notification, not a prompt.
+
+Rows sharing message.id are one assistant message. end_turn and stop_sequence
+complete it, tool_use means more work followed, max_tokens truncates, and
+refusal or isApiErrorMessage fail. Without a stop_reason (older versions), text
+without tool calls completes. Reply selection otherwise follows the Pi rules.
+
+The title is the latest custom-title, else the latest ai-title. The workspace
+is the first cwd and the version the first version field. Thinking blocks are
+never shown.
 
 vim:tw=78:ts=8:noet:ft=help:norl:

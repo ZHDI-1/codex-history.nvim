@@ -995,7 +995,7 @@ mod tests {
         let mut app = App::new_picker(&backends, PathBuf::new(), ViewMode::AnswersOnly);
         let request = app.fuzzy_request();
         assert_eq!(request.prompt, "Backends");
-        assert_eq!(request.candidates.len(), 2);
+        assert_eq!(request.candidates.len(), 3);
         assert!(request.candidates[1].search_text.contains("Pi"));
         assert!(matches!(
             app.apply_fuzzy_selection(FuzzyTarget::Backend(1)),

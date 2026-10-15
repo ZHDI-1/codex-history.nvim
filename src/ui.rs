@@ -316,7 +316,9 @@ fn draw_sessions(frame: &mut Frame<'_>, app: &App, area: Rect, palette: &Palette
                         session.agent_path.as_deref().unwrap_or("primary")
                     )),
                     Line::raw(match (&session.cli_version, session.schema_version) {
-                        (Some(version), _) => format!("Codex CLI: {version}"),
+                        (Some(version), _) => {
+                            format!("{} CLI: {version}", session.backend_label)
+                        }
                         (_, Some(version)) => format!("Storage schema: v{version}"),
                         _ => "Version: unknown".to_owned(),
                     }),

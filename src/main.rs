@@ -45,11 +45,15 @@ struct Cli {
     #[arg(long, value_name = "PATH", global = true)]
     pi_sessions_dir: Option<PathBuf>,
 
+    /// Claude Code config directory (defaults to $CLAUDE_CONFIG_DIR or ~/.claude)
+    #[arg(long, value_name = "PATH", global = true)]
+    claude_home: Option<PathBuf>,
+
     /// Directory where Markdown exports are created
     #[arg(long, value_name = "PATH", default_value = ".", global = true)]
     export_dir: PathBuf,
 
-    /// Hide Codex sessions from archived_sessions (no effect for Pi)
+    /// Hide Codex sessions from archived_sessions (Codex only)
     #[arg(long, global = true)]
     active_only: bool,
 
@@ -116,6 +120,7 @@ fn main() -> Result<()> {
         codex_home: cli.codex_home.clone(),
         pi_home: cli.pi_home.clone(),
         pi_sessions_dir: cli.pi_sessions_dir.clone(),
+        claude_home: cli.claude_home.clone(),
         include_archived: !cli.active_only,
     };
     if let Some(command) = cli.command {

@@ -2,7 +2,7 @@
 name = "codex-history"
 version = "0.1.0"
 edition = "2024"
-description = "A terminal and Neovim browser for local Codex and Pi session history"
+description = "A terminal and Neovim browser for local Codex, Pi and Claude Code session history"
 license = "MIT"
 repository = "https://github.com/ZHDI-1/codex-history.nvim"
 homepage = "https://github.com/ZHDI-1/codex-history.nvim"

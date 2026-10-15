@@ -18,7 +18,7 @@ pub struct SessionSummary {
     pub backend_label: String,
     pub name: Option<String>,
     pub source: String,
-    /// Codex CLI version. Retained for JSON v1 compatibility.
+    /// CLI version recorded by Codex or Claude Code. Retained for JSON v1 compatibility.
     pub cli_version: Option<String>,
     /// Backend storage schema version (for example, the Pi session version).
     pub schema_version: Option<u64>,

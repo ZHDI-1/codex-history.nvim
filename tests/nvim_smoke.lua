@@ -2,6 +2,7 @@ local root = vim.env.CODEX_HISTORY_ROOT or vim.fn.getcwd()
 local command = vim.env.CODEX_HISTORY_BACKEND or (root .. "/target/debug/codex-history")
 local codex_fixture = root .. "/tests/fixtures/codex-home"
 local pi_fixture = root .. "/tests/fixtures/pi-sessions"
+local claude_fixture = root .. "/tests/fixtures/claude-home"
 local export_dir = vim.fn.tempname()
 local fzf_calls = {}
 
@@ -81,7 +82,7 @@ history.setup({
 })
 vim.cmd("CodexHistory")
 local picker_buf = vim.api.nvim_get_current_buf()
-wait_contains(picker_buf, "2 backends", "backend picker did not render")
+wait_contains(picker_buf, "3 backends", "backend picker did not render")
 assert(buffer_contains(picker_buf, "Codex"))
 assert(buffer_contains(picker_buf, "Pi"))
 assert(vim.bo[picker_buf].filetype == "codex-history")
@@ -162,7 +163,7 @@ assert(vim.bo[picker_buf].filetype == "codex-history")
 vim.cmd("CodexHistoryBack")
 vim.cmd("CodexHistoryBack")
 assert(vim.api.nvim_buf_is_valid(picker_buf), "picker-backed browser closed at its root")
-assert(buffer_contains(picker_buf, "2 backends"), "back did not return to backend picker")
+assert(buffer_contains(picker_buf, "3 backends"), "back did not return to backend picker")
 
 -- Select Pi in the same buffer and route every action through Pi.
 activate(picker_buf, "Pi")
@@ -222,7 +223,7 @@ vim.cmd("CodexHistory")
 local codex_buf = vim.api.nvim_get_current_buf()
 local codex_win = vim.api.nvim_get_current_win()
 wait_contains(codex_buf, "2 sessions", "explicit Codex backend did not bypass picker")
-assert(not buffer_contains(codex_buf, "2 backends"))
+assert(not buffer_contains(codex_buf, "3 backends"))
 
 history.setup({
   command = command,
@@ -235,7 +236,29 @@ vim.cmd("CodexHistory")
 local pi_buf = vim.api.nvim_get_current_buf()
 local pi_win = vim.api.nvim_get_current_win()
 wait_contains(pi_buf, "/work/pi", "explicit Pi backend did not bypass picker")
-assert(not buffer_contains(pi_buf, "2 backends"))
+assert(not buffer_contains(pi_buf, "3 backends"))
+
+history.setup({
+  command = command,
+  backend = "claude",
+  claude_home = claude_fixture,
+  open_cmd = "tabnew",
+})
+vim.cmd("CodexHistory")
+local claude_buf = vim.api.nvim_get_current_buf()
+wait_contains(claude_buf, "/work/claude", "explicit Claude Code backend did not bypass picker")
+assert(buffer_contains(claude_buf, "CLAUDE CODE HISTORY"))
+activate(claude_buf, "/work/claude")
+wait_contains(claude_buf, "Parser session", "Claude Code session list did not render")
+activate(claude_buf, "Parser session")
+wait_contains(claude_buf, "Rewound branch", "Claude Code clean transcript did not render")
+assert(not buffer_contains(claude_buf, "Deleted everything."))
+vim.cmd("CodexHistoryFull")
+wait_contains(
+  claude_buf,
+  "Deleted everything.",
+  "Claude Code full mode did not show the rewound branch"
+)
 
 -- Replace global setup with unusable roots, then refresh both old buffers.
 history.setup({
